@@ -1,5 +1,6 @@
 build/
 *.tar.gz
 *.zip
+*.deb
 .DS_Store
 *.dSYM/

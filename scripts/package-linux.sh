@@ -1,0 +1,58 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+VERSION="${1:-0.2.0}"
+VERSION_CLEAN="${VERSION#v}"
+UNAME_M="$(uname -m)"
+
+case "$UNAME_M" in
+  x86_64|amd64)
+    TAR_ARCH="x86_64"
+    DEB_ARCH="amd64"
+    ;;
+  aarch64|arm64)
+    TAR_ARCH="arm64"
+    DEB_ARCH="arm64"
+    ;;
+  *)
+    TAR_ARCH="$UNAME_M"
+    DEB_ARCH="$UNAME_M"
+    ;;
+esac
+
+STAGE_TAR="build/pkg-tar/apple-explorer-${VERSION}-linux-${TAR_ARCH}"
+STAGE_DEB="build/pkg-deb/apple-explorer_${VERSION_CLEAN}_${DEB_ARCH}"
+
+rm -rf "build/pkg-tar" "build/pkg-deb"
+mkdir -p "$STAGE_TAR" "$STAGE_DEB/DEBIAN"
+
+# 1. Portable Linux tarball (PREFIX="", relative layout bin/, sbin/, include/, lib/)
+make install WITH_FUSE=1 PREFIX="" DESTDIR="$(pwd)/$STAGE_TAR"
+cp -p README.md LICENSE "$STAGE_TAR/"
+tar -czf "apple-explorer-${VERSION}-linux-${TAR_ARCH}.tar.gz" -C "build/pkg-tar" "apple-explorer-${VERSION}-linux-${TAR_ARCH}"
+
+# 2. Debian / Ubuntu .deb package (/usr/bin, /usr/sbin/mount.*, /usr/include, /usr/lib)
+make install WITH_FUSE=1 PREFIX="/usr" DESTDIR="$(pwd)/$STAGE_DEB"
+cat > "$STAGE_DEB/DEBIAN/control" <<EOF
+Package: apple-explorer
+Version: ${VERSION_CLEAN}
+Section: utils
+Priority: optional
+Architecture: ${DEB_ARCH}
+Depends: libc6, fuse3
+Maintainer: Chris Moriarty <1413232+cwmoriarty@users.noreply.github.com>
+Homepage: https://github.com/cwmoriarty/apple-explorer
+Description: Read-only HFS, HFS+, APFS, FileVault 2, sparsebundle, and Time Machine reader
+ Standalone C11 CLI, library, and FUSE3 /sbin/mount.<fstype> helpers (mount.apfs,
+ mount.hfsplus-tm, mount.sparsebundle, mount.dmg) for mounting and extracting Apple
+ volumes and Time Machine backups in user space on Linux.
+EOF
+
+if command -v dpkg-deb >/dev/null 2>&1; then
+  dpkg-deb --build --root-owner-group "$STAGE_DEB" "apple-explorer_${VERSION_CLEAN}_${DEB_ARCH}.deb"
+fi
+
+# Smoke-testLinux mount(8) --fake invocation via mount.apfs symlink
+if [ -x "$STAGE_DEB/usr/sbin/mount.apfs" ]; then
+  "$STAGE_DEB/usr/sbin/mount.apfs" --version >/dev/null
+fi

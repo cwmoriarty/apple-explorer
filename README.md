@@ -26,7 +26,20 @@ Standalone C11 library, CLI, user-space mount driver, and zero-install portable 
 
 ### Windows 10 and 11 (Portable ZIP)
 
-Download `apple-explorer-v0.1.0-windows-x64-portable.zip` from the [Releases](https://github.com/cwmoriarty/apple-explorer/releases) page, extract anywhere, and run `AppleExplorer.exe` (or `apple-explorer.exe` from PowerShell / Command Prompt).
+Download `apple-explorer-v0.2.0-windows-x64-portable.zip` from the [Releases](https://github.com/cwmoriarty/apple-explorer/releases) page, extract anywhere, and run `AppleExplorer.exe` (or `apple-explorer.exe` from PowerShell / Command Prompt).
+
+### Linux (Prebuilt `.deb`, Portable `.tar.gz`, or Homebrew)
+
+Install the prebuilt Debian/Ubuntu package (`amd64` or `arm64`) or portable Linux tarball from [Releases](https://github.com/cwmoriarty/apple-explorer/releases):
+
+```bash
+sudo apt install ./apple-explorer_0.2.0_amd64.deb
+
+# Standard Linux mount(8) and /etc/fstab helpers are installed into /usr/sbin:
+sudo mount -t apfs /dev/sdb2 /mnt/mac -o ro,uid=1000,gid=1000
+sudo mount -t hfsplus-tm /dev/sdc2 /mnt/timemachine -o ro,uid=1000
+sudo mount -t sparsebundle /srv/nas/MacBackup.sparsebundle /mnt/backup -o ro,uid=1000
+```
 
 ### macOS and Linux (Homebrew or Source)
 

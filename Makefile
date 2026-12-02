@@ -1,6 +1,7 @@
 CC       ?= cc
 AR       ?= ar
 PREFIX   ?= /usr/local
+SBINDIR  ?= $(PREFIX)/sbin
 DESTDIR  ?=
 BUILD    ?= build
 
@@ -50,6 +51,14 @@ STATIC_LIB := $(BUILD)/libappleexplorer.a
 CLI_BIN    := $(BUILD)/apple-explorer
 FUSE_BIN   := $(BUILD)/apple-explorer-mount
 TEST_BIN   := $(BUILD)/test_apple_explorer
+
+MOUNT_HELPERS := \
+	mount.apple-explorer \
+	mount.apfs \
+	mount.hfsplus-tm \
+	mount.hfs-aex \
+	mount.sparsebundle \
+	mount.dmg
 
 TARGETS := $(STATIC_LIB) $(CLI_BIN)
 ifeq ($(ENABLE_FUSE),1)
@@ -112,7 +121,11 @@ install: all
 	cp -p $(STATIC_LIB) "$(DESTDIR)$(PREFIX)/lib/libappleexplorer.a"
 	cp -p $(CLI_BIN) "$(DESTDIR)$(PREFIX)/bin/apple-explorer"
 	@if [ "$(ENABLE_FUSE)" = "1" ]; then \
+		mkdir -p "$(DESTDIR)$(SBINDIR)"; \
 		cp -p $(FUSE_BIN) "$(DESTDIR)$(PREFIX)/bin/apple-explorer-mount"; \
+		for h in $(MOUNT_HELPERS); do \
+			ln -sf ../bin/apple-explorer-mount "$(DESTDIR)$(SBINDIR)/$$h"; \
+		done; \
 	fi
 
 clean:

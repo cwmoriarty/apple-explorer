@@ -4,6 +4,7 @@
 
 #include "apple_explorer.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <fuse.h>
 #include <pthread.h>
 #include <stdio.h>
@@ -26,8 +27,8 @@ static aex_fuse_state_t g_state;
 static void attr_to_stat(const aex_attr_t *a, struct stat *st) {
     memset(st, 0, sizeof(*st));
     st->st_ino = (ino_t)a->ino;
-    st->st_mode = (mode_t)(a->mode & ~(uint32_t)0222);
-    st->st_nlink = (nlink_t)(a->nlink ? a->nlink : 1U);
+    st->st_mode = (mode_t)(a->mode & ~(mode_t)0222);
+    st->st_nlink = (nlink_t)(a->nlink ? a->nlink : 1);
     st->st_uid = g_state.override_uid ? g_state.uid : (uid_t)a->uid;
     st->st_gid = g_state.override_gid ? g_state.gid : (gid_t)a->gid;
     st->st_size = (off_t)a->size;
@@ -37,7 +38,7 @@ static void attr_to_stat(const aex_attr_t *a, struct stat *st) {
     st->st_ctime = (time_t)a->ctime_sec;
 }
 
-static int af_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi) {
+static int aex_fuse_getattr(const char *path, struct stat *stbuf, struct fuse_file_info *fi) {
     (void)fi;
     pthread_mutex_lock(&g_state.lock);
     uint64_t ino = 0;
@@ -54,18 +55,20 @@ static int af_getattr(const char *path, struct stat *stbuf, struct fuse_file_inf
 typedef struct {
     void           *buf;
     fuse_fill_dir_t filler;
-} af_dir_pack_t;
+} dir_pack_t;
 
-static int af_dir_cb(void *user_ctx, const char *name, uint64_t ino, aex_ftype_t ftype) {
-    af_dir_pack_t *pk = (af_dir_pack_t *)user_ctx;
+static int readdir_cb(void *user_ctx, const char *name, uint64_t ino, aex_ftype_t ftype) {
+    dir_pack_t *pk = (dir_pack_t *)user_ctx;
     struct stat st;
     memset(&st, 0, sizeof(st));
     st.st_ino = (ino_t)ino;
-    st.st_mode = (ftype == AEX_FT_DIR) ? (S_IFDIR | 0555) : (ftype == AEX_FT_SYMLINK) ? (S_IFLNK | 0777) : (S_IFREG | 0444);
+    if (ftype == AEX_FT_DIR) st.st_mode = S_IFDIR | 0555;
+    else if (ftype == AEX_FT_SYMLINK) st.st_mode = S_IFLNK | 0777;
+    else st.st_mode = S_IFREG | 0444;
     return pk->filler(pk->buf, name, &st, 0, (enum fuse_fill_dir_flags)0);
 }
 
-static int af_readdir(
+static int aex_fuse_readdir(
     const char *path,
     void *buf,
     fuse_fill_dir_t filler,
@@ -73,21 +76,23 @@ static int af_readdir(
     struct fuse_file_info *fi,
     enum fuse_readdir_flags flags
 ) {
-    (void)offset; (void)fi; (void)flags;
+    (void)offset;
+    (void)fi;
+    (void)flags;
     pthread_mutex_lock(&g_state.lock);
     uint64_t ino = 0;
     int rc = aex_lookup_path(g_state.fs, path, &ino);
     if (rc == 0) {
         filler(buf, ".", NULL, 0, (enum fuse_fill_dir_flags)0);
         filler(buf, "..", NULL, 0, (enum fuse_fill_dir_flags)0);
-        af_dir_pack_t pk = { buf, filler };
-        rc = aex_readdir(g_state.fs, ino, af_dir_cb, &pk);
+        dir_pack_t pk = { buf, filler };
+        rc = aex_readdir(g_state.fs, ino, readdir_cb, &pk);
     }
     pthread_mutex_unlock(&g_state.lock);
     return rc;
 }
 
-static int af_open(const char *path, struct fuse_file_info *fi) {
+static int aex_fuse_open(const char *path, struct fuse_file_info *fi) {
     if ((fi->flags & O_ACCMODE) != O_RDONLY) return -EROFS;
     pthread_mutex_lock(&g_state.lock);
     uint64_t ino = 0;
@@ -97,31 +102,29 @@ static int af_open(const char *path, struct fuse_file_info *fi) {
     return rc;
 }
 
-static int af_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
+static int aex_fuse_read(const char *path, char *buf, size_t size, off_t offset, struct fuse_file_info *fi) {
     if (offset < 0) return -EINVAL;
     pthread_mutex_lock(&g_state.lock);
-    uint64_t ino = (fi && fi->fh != 0) ? fi->fh : 0;
+    uint64_t ino = (fi && fi->fh) ? fi->fh : 0;
     int rc = 0;
-    if (ino == 0) rc = aex_lookup_path(g_state.fs, path, &ino);
+    if (!ino) rc = aex_lookup_path(g_state.fs, path, &ino);
     size_t got = 0;
     if (rc == 0) rc = aex_read(g_state.fs, ino, (uint64_t)offset, size, buf, &got);
     pthread_mutex_unlock(&g_state.lock);
     return (rc < 0) ? rc : (int)got;
 }
 
-static int af_readlink(const char *path, char *buf, size_t size) {
+static int aex_fuse_readlink(const char *path, char *buf, size_t size) {
     pthread_mutex_lock(&g_state.lock);
     uint64_t ino = 0;
     int rc = aex_lookup_path(g_state.fs, path, &ino);
-    if (rc == 0) {
-        size_t got = 0;
-        rc = aex_readlink(g_state.fs, ino, buf, size, &got);
-    }
+    size_t got = 0;
+    if (rc == 0) rc = aex_readlink(g_state.fs, ino, buf, size, &got);
     pthread_mutex_unlock(&g_state.lock);
     return rc;
 }
 
-static int af_statfs(const char *path, struct statvfs *stbuf) {
+static int aex_fuse_statfs(const char *path, struct statvfs *stbuf) {
     (void)path;
     memset(stbuf, 0, sizeof(*stbuf));
     pthread_mutex_lock(&g_state.lock);
@@ -134,13 +137,13 @@ static int af_statfs(const char *path, struct statvfs *stbuf) {
         stbuf->f_blocks = (fsblkcnt_t)(tot / bsz);
         stbuf->f_bfree = 0;
         stbuf->f_bavail = 0;
-        stbuf->f_namemax = 255U;
+        stbuf->f_namemax = 255;
     }
     pthread_mutex_unlock(&g_state.lock);
     return rc;
 }
 
-static void af_destroy(void *priv) {
+static void aex_fuse_destroy(void *priv) {
     (void)priv;
     if (g_state.fs) {
         aex_close(g_state.fs);
@@ -150,17 +153,23 @@ static void af_destroy(void *priv) {
 }
 
 static const struct fuse_operations k_ops = {
-    .getattr  = af_getattr,
-    .readlink = af_readlink,
-    .open     = af_open,
-    .read     = af_read,
-    .statfs   = af_statfs,
-    .readdir  = af_readdir,
-    .destroy  = af_destroy,
+    .getattr  = aex_fuse_getattr,
+    .readlink = aex_fuse_readlink,
+    .open     = aex_fuse_open,
+    .read     = aex_fuse_read,
+    .statfs   = aex_fuse_statfs,
+    .readdir  = aex_fuse_readdir,
+    .destroy  = aex_fuse_destroy,
 };
 
-static void filter_mount_options(const char *raw_opts, char *out_opts, size_t out_cap) {
-    snprintf(out_opts, out_cap, "ro");
+static void filter_mount_options(
+    const char *raw_opts,
+    aex_open_options_t *open_opts,
+    char *snap_buf,
+    size_t snap_cap,
+    char *out_opts,
+    size_t out_cap
+) {
     if (!raw_opts || !raw_opts[0]) return;
     char *copy = strdup(raw_opts);
     if (!copy) return;
@@ -172,14 +181,25 @@ static void filter_mount_options(const char *raw_opts, char *out_opts, size_t ou
         } else if (strncmp(tok, "gid=", 4) == 0) {
             g_state.override_gid = 1;
             g_state.gid = (gid_t)strtoul(tok + 4, NULL, 10);
+        } else if (strncmp(tok, "partition=", 10) == 0) {
+            open_opts->partition_index = atoi(tok + 10);
+        } else if (strncmp(tok, "volume=", 7) == 0) {
+            open_opts->volume_index = atoi(tok + 7);
+        } else if (strncmp(tok, "snapshot=", 9) == 0) {
+            snprintf(snap_buf, snap_cap, "%.*s", (int)(snap_cap - 1U), tok + 9);
+            open_opts->snapshot_name = snap_buf;
         } else if (strcmp(tok, "allow_other") == 0 ||
                    strcmp(tok, "default_permissions") == 0 ||
+                   strncmp(tok, "fsname=", 7) == 0 ||
+                   strncmp(tok, "subtype=", 8) == 0 ||
                    strncmp(tok, "volname=", 8) == 0) {
 #ifndef __APPLE__
             if (strncmp(tok, "volname=", 8) == 0) continue;
 #endif
             size_t cur = strlen(out_opts);
-            snprintf(out_opts + cur, out_cap - cur, ",%s", tok);
+            if (cur + strlen(tok) + 2U < out_cap) {
+                snprintf(out_opts + cur, out_cap - cur, ",%s", tok);
+            }
         }
     }
     free(copy);
@@ -189,21 +209,37 @@ int main(int argc, char **argv) {
     memset(&g_state, 0, sizeof(g_state));
     pthread_mutex_init(&g_state.lock, NULL);
 
+    const char *prog_base = strrchr(argv[0], '/');
+    prog_base = prog_base ? (prog_base + 1) : argv[0];
+    int is_mount_helper = (strncmp(prog_base, "mount.", 6) == 0);
+    const char *helper_subtype = is_mount_helper ? (prog_base + 6) : "apple-explorer";
+
     aex_open_options_t opts = { -1, -1, NULL, NULL };
     char pw_buf[512] = "";
+    char snap_buf[256] = "";
     const char *target = NULL;
     const char *mountpoint = NULL;
     int foreground = 0;
+    int fake_mount = 0;
     int debug = 0;
     char filtered_opts[512];
     snprintf(filtered_opts, sizeof(filtered_opts), "ro");
 
     for (int i = 1; i < argc; i++) {
         const char *a = argv[i];
-        if (strcmp(a, "-f") == 0) foreground = 1;
-        else if (strcmp(a, "-d") == 0) { debug = 1; foreground = 1; }
-        else if (strcmp(a, "-r") == 0) { /* always ro */ }
-        else if (strcmp(a, "--partition") == 0 && i + 1 < argc) opts.partition_index = atoi(argv[++i]);
+        if (strcmp(a, "--foreground") == 0) foreground = 1;
+        else if (strcmp(a, "-f") == 0) {
+            if (is_mount_helper) fake_mount = 1; /* Linux mount(8) --fake */
+            else foreground = 1;
+        } else if (strcmp(a, "-d") == 0) { debug = 1; foreground = 1; }
+        else if (strcmp(a, "-r") == 0 || strcmp(a, "-w") == 0 ||
+                 strcmp(a, "-n") == 0 || strcmp(a, "-v") == 0 || strcmp(a, "-s") == 0) {
+            /* Standard Linux mount(8) flags (-n no-mtab, -v verbose, -s sloppy, -r/-w) */
+        } else if (strcmp(a, "-N") == 0 && i + 1 < argc) {
+            i++; /* Linux mount(8) namespace argument */
+        } else if (strcmp(a, "-t") == 0 && i + 1 < argc) {
+            i++; /* Optional subtype from mount(8) */
+        } else if (strcmp(a, "--partition") == 0 && i + 1 < argc) opts.partition_index = atoi(argv[++i]);
         else if (strcmp(a, "--volume") == 0 && i + 1 < argc) opts.volume_index = atoi(argv[++i]);
         else if (strcmp(a, "--snapshot") == 0 && i + 1 < argc) opts.snapshot_name = argv[++i];
         else if (strcmp(a, "--password-stdin") == 0) {
@@ -213,9 +249,14 @@ int main(int argc, char **argv) {
                 opts.password = pw_buf;
             }
         } else if (strcmp(a, "-o") == 0 && i + 1 < argc) {
-            filter_mount_options(argv[++i], filtered_opts, sizeof(filtered_opts));
+            filter_mount_options(argv[++i], &opts, snap_buf, sizeof(snap_buf), filtered_opts, sizeof(filtered_opts));
+        } else if (strncmp(a, "-o", 2) == 0 && a[2] != '\0') {
+            filter_mount_options(a + 2, &opts, snap_buf, sizeof(snap_buf), filtered_opts, sizeof(filtered_opts));
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
             printf("apple-explorer-mount %s\n", aex_version());
+            return 0;
+        } else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+            printf("Usage: %s [-f|--foreground] [--volume N] [--snapshot name] [--password-stdin] [-o opts] <target> <mountpoint>\n", argv[0]);
             return 0;
         } else if (a[0] != '-') {
             if (!target) target = a;
@@ -224,7 +265,7 @@ int main(int argc, char **argv) {
     }
 
     if (!target || !mountpoint) {
-        fprintf(stderr, "Usage: %s [-f] [--volume N] [--snapshot name] [--password-stdin] [-o opts] <target> <mountpoint>\n", argv[0]);
+        fprintf(stderr, "Usage: %s [-f|--foreground] [--volume N] [--snapshot name] [--password-stdin] [-o opts] <target> <mountpoint>\n", argv[0]);
         return 1;
     }
 
@@ -234,6 +275,22 @@ int main(int argc, char **argv) {
         fprintf(stderr, "%s: failed to open %s: %s\n", argv[0], target, aex_strerror(rc));
         return 1;
     }
+
+    if (fake_mount) {
+        aex_close(g_state.fs);
+        g_state.fs = NULL;
+        pthread_mutex_destroy(&g_state.lock);
+        return 0;
+    }
+
+#ifdef __linux__
+    if (strstr(filtered_opts, "subtype=") == NULL) {
+        size_t cur = strlen(filtered_opts);
+        snprintf(filtered_opts + cur, sizeof(filtered_opts) - cur, ",subtype=%s", helper_subtype);
+    }
+#else
+    (void)helper_subtype;
+#endif
 
     char *fuse_argv[8];
     int fuse_argc = 0;

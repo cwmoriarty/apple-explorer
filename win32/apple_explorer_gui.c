@@ -553,7 +553,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShowC
 
     g_ui.hwndMain = CreateWindowExA(
         0, "AppleExplorerMainWnd",
-        "Apple Explorer v0.1.0 — Portable HFS, HFS+, APFS, FileVault 2, and Time Machine Reader",
+        "Apple Explorer v" AEX_VERSION " — Portable HFS, HFS+, APFS, FileVault 2, and Time Machine Reader",
         WS_OVERLAPPEDWINDOW | WS_VISIBLE,
         CW_USEDEFAULT, CW_USEDEFAULT, 1010, 620, NULL, NULL, hInst, NULL
     );
