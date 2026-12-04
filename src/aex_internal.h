@@ -63,12 +63,21 @@ static inline void aex_put_le64(void *p, uint64_t v) {
     uint8_t *b = (uint8_t *)p;
     for (int i = 0; i < 8; i++) b[i] = (uint8_t)((v >> (i * 8)) & 0xFFU);
 }
+static inline void aex_put_be16(void *p, uint16_t v) {
+    uint8_t *b = (uint8_t *)p;
+    b[0] = (uint8_t)(v >> 8);
+    b[1] = (uint8_t)(v);
+}
 static inline void aex_put_be32(void *p, uint32_t v) {
     uint8_t *b = (uint8_t *)p;
     b[0] = (uint8_t)(v >> 24);
     b[1] = (uint8_t)(v >> 16);
     b[2] = (uint8_t)(v >> 8);
     b[3] = (uint8_t)(v);
+}
+static inline void aex_put_be64(void *p, uint64_t v) {
+    aex_put_be32(p, (uint32_t)(v >> 32));
+    aex_put_be32((uint8_t *)p + 4, (uint32_t)v);
 }
 
 /* Crypto & Checksum Primitives (crypto_compress.c) */
@@ -118,6 +127,7 @@ int aex_decmpfs_decompress(
 
 /* UTF-16BE / MacRoman Conversion & Case Folding (crypto_compress.c) */
 size_t aex_utf16be_to_utf8(const uint8_t *u16be, size_t char_count, char *out_utf8, size_t out_cap);
+size_t aex_utf8_to_utf16be(const char *utf8, uint8_t *out_u16be, size_t max_chars);
 size_t aex_macroman_to_utf8(const uint8_t *mac, size_t len, char *out_utf8, size_t out_cap);
 int aex_strcasecmp_utf8(const char *a, const char *b);
 
@@ -129,6 +139,9 @@ typedef struct {
 } aex_slice_t;
 
 int aex_slice_read(const aex_slice_t *sl, uint64_t off, size_t len, void *buf);
+int aex_slice_write(const aex_slice_t *sl, uint64_t off, size_t len, const void *buf);
+int aex_slice_sync(const aex_slice_t *sl);
+int aex_stream_can_write(const aex_stream_t *st);
 
 /* Filesystem Vtable */
 typedef struct aex_fs_ops {
@@ -141,12 +154,24 @@ typedef struct aex_fs_ops {
     int (*lookup)(void *priv, uint64_t dir_ino, const char *name, uint64_t *out_ino);
     int (*read_data)(void *priv, uint64_t ino, int is_rsrc, uint64_t offset, size_t length, void *buffer, size_t *out_read);
     int (*readlink)(void *priv, uint64_t ino, char *buffer, size_t buffer_cap, size_t *out_len);
+    int (*create)(void *priv, uint64_t dir_ino, const char *name, uint32_t mode, uint64_t *out_ino);
+    int (*mkdir_op)(void *priv, uint64_t dir_ino, const char *name, uint32_t mode, uint64_t *out_ino);
+    int (*symlink_op)(void *priv, uint64_t dir_ino, const char *name, const char *target, uint64_t *out_ino);
+    int (*write_data)(void *priv, uint64_t ino, uint64_t offset, size_t length, const void *buffer, size_t *out_written);
+    int (*truncate_op)(void *priv, uint64_t ino, uint64_t new_size);
+    int (*unlink_op)(void *priv, uint64_t dir_ino, const char *name);
+    int (*rmdir_op)(void *priv, uint64_t dir_ino, const char *name);
+    int (*rename_op)(void *priv, uint64_t old_dir_ino, const char *old_name, uint64_t new_dir_ino, const char *new_name);
+    int (*chmod_op)(void *priv, uint64_t ino, uint32_t mode);
+    int (*utimens_op)(void *priv, uint64_t ino, int64_t atime_sec, int64_t mtime_sec);
+    int (*sync_op)(void *priv);
 } aex_fs_ops_t;
 
 struct aex_handle {
     aex_stream_t       *owned_stream;
     aex_slice_t         slice;
     aex_fs_kind_t       kind;
+    int                 writable;
     char                vol_name[128];
     const aex_fs_ops_t *ops;
     void               *priv;
@@ -154,7 +179,7 @@ struct aex_handle {
 
 /* HFS / HFS+ / HFSX + Backups.backupdb Driver (fs_hfs.c) */
 int aex_hfs_probe_slice(const aex_slice_t *sl, aex_fs_kind_t *out_kind, char *out_label, size_t label_cap);
-int aex_hfs_open(aex_t *h);
+int aex_hfs_open(aex_t *h, int want_writable);
 
 /* APFS + FileVault 2 + Snapshots Driver (fs_apfs.c) */
 int aex_apfs_probe_slice(const aex_slice_t *sl);

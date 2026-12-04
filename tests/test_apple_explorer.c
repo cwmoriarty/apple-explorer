@@ -466,6 +466,107 @@ static int mem_read_cb(void *ctx, uint64_t off, size_t len, void *buf) {
     return 0;
 }
 
+typedef struct {
+    uint8_t *buf;
+    size_t   cap;
+} rw_mem_t;
+
+static int rw_mem_read_cb(void *ctx, uint64_t off, size_t len, void *buf) {
+    const rw_mem_t *m = (const rw_mem_t *)ctx;
+    if (off > m->cap || len > m->cap - (size_t)off) return -EIO;
+    memcpy(buf, m->buf + (size_t)off, len);
+    return 0;
+}
+
+static int rw_mem_write_cb(void *ctx, uint64_t off, size_t len, const void *buf) {
+    rw_mem_t *m = (rw_mem_t *)ctx;
+    if (off > m->cap || len > m->cap - (size_t)off) return -EIO;
+    memcpy(m->buf + (size_t)off, buf, len);
+    return 0;
+}
+
+/* Build a clean unmounted writable HFS+ image with AllocationFile bitmap */
+static void build_writable_hfsplus_image(uint8_t *img, size_t img_len) {
+    memset(img, 0, img_len);
+    const uint32_t bsz = 4096U;
+    const uint32_t total_blks = (uint32_t)(img_len / bsz);
+
+    uint8_t *vh = img + 1024U;
+    put_be16(vh + 0U, 0x482BU); /* 'H+' */
+    put_be16(vh + 2U, 4U);
+    put_be32(vh + 4U, 0x00000100U); /* kHFSVolumeUnmountedBit */
+    put_be32(vh + 32U, 0U); /* fileCount */
+    put_be32(vh + 36U, 0U); /* folderCount */
+    put_be32(vh + 40U, bsz);
+    put_be32(vh + 44U, total_blks);
+    put_be32(vh + 48U, total_blks - 6U); /* blocks 0..4 and last block allocated */
+    put_be32(vh + 52U, 5U);  /* nextAllocation */
+    put_be32(vh + 64U, 16U); /* nextCatalogID */
+
+    /* AllocationFile at block 1 (4096B = covers up to 32768 blocks) */
+    put_be64(vh + 112U + 0U, bsz);
+    put_be32(vh + 112U + 12U, 1U);
+    put_be32(vh + 112U + 16U, 1U);
+    put_be32(vh + 112U + 20U, 1U);
+
+    uint8_t *bm = img + 1U * bsz;
+    bm[0] = 0xF8U; /* blocks 0, 1, 2, 3, 4 allocated */
+    uint32_t last_blk = total_blks - 1U;
+    bm[last_blk >> 3] |= (uint8_t)(0x80U >> (last_blk & 7U));
+
+    /* CatalogFile at blocks 2..3 (2 nodes of 4096B) */
+    put_be64(vh + 272U + 0U, 2ULL * bsz);
+    put_be32(vh + 272U + 12U, 2U);
+    put_be32(vh + 272U + 16U, 2U);
+    put_be32(vh + 272U + 20U, 2U);
+
+    /* Catalog Node 0 (Header) */
+    uint8_t *cn0 = img + 2U * bsz;
+    cn0[8] = 1; /* header */
+    put_be16(cn0 + 10U, 1U);
+    put_be16(cn0 + 14U + 0U, 1U);     /* treeDepth = 1 */
+    put_be32(cn0 + 14U + 2U, 1U);     /* rootNode = 1 */
+    put_be32(cn0 + 14U + 6U, 2U);     /* leafRecords = 2 */
+    put_be32(cn0 + 14U + 10U, 1U);    /* firstLeafNode = 1 */
+    put_be32(cn0 + 14U + 14U, 1U);    /* lastLeafNode = 1 */
+    put_be16(cn0 + 14U + 18U, 4096U); /* nodeSize = 4096 */
+    put_be16(cn0 + 14U + 20U, 516U);  /* maxKeyLength = 516 */
+    put_be32(cn0 + 14U + 22U, 2U);    /* totalNodes = 2 */
+    put_be32(cn0 + 14U + 26U, 0U);    /* freeNodes = 0 */
+    put_be32(cn0 + 14U + 32U, 0x00000006U); /* kBTBigKeysMask | kBTVariableIndexKeysMask */
+    put_be16(cn0 + 4094U, 14U);
+    put_be16(cn0 + 4092U, 120U);
+
+    /* Catalog Node 1 (Leaf): root folder (1, "WritableHFS") + root thread (2, "") */
+    uint8_t *cn1 = img + 3U * bsz;
+    cn1[8] = (uint8_t)-1;
+    cn1[9] = 1U;
+    put_be16(cn1 + 10U, 2U);
+
+    uint16_t u16[32];
+    size_t ulen = ascii_to_u16("WritableHFS", u16);
+    size_t r0 = 14U;
+    size_t d0 = write_hfsp_cat_key(cn1, r0, 1U, u16, ulen);
+    put_be16(cn1 + d0 + 0U, 1U); /* folder */
+    put_be32(cn1 + d0 + 8U, 2U); /* CNID 2 */
+    put_be16(cn1 + d0 + 42U, 0040755U);
+    size_t r1 = (d0 + 88U + 1U) & ~(size_t)1U;
+
+    size_t d1 = write_hfsp_cat_key(cn1, r1, 2U, u16, 0U);
+    put_be16(cn1 + d1 + 0U, 3U); /* folder thread */
+    put_be32(cn1 + d1 + 4U, 1U); /* parentID = 1 */
+    put_be16(cn1 + d1 + 8U, (uint16_t)ulen);
+    for (size_t i = 0; i < ulen; i++) put_be16(cn1 + d1 + 10U + i * 2U, u16[i]);
+    size_t free_off = (d1 + 10U + ulen * 2U + 1U) & ~(size_t)1U;
+
+    put_be16(cn1 + 4094U, (uint16_t)r0);
+    put_be16(cn1 + 4092U, (uint16_t)r1);
+    put_be16(cn1 + 4090U, (uint16_t)free_off);
+
+    /* Alternate VolumeHeader at img_len - 1024 */
+    memcpy(img + img_len - 1024U, vh, 512U);
+}
+
 /* Base64 encoder for synthetic UDIF .dmg test */
 static void b64_encode(const uint8_t *in, size_t len, char *out) {
     static const char t[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -651,8 +752,212 @@ int main(void) {
         printf("  [PASS] APFS Fletcher-64 checkpoints + snap_meta_tree + /Backups timeline\n");
     }
 
+    /* 3b. Security regression: aex_extract_path must not follow pre-existing or extracted directory symlinks outside dest */
+    {
+        size_t sz = 65536U;
+        uint8_t *img = (uint8_t *)malloc(sz);
+        build_classic_hfs_image(img, sz);
+
+        aex_t *fs = NULL;
+        assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) == 0);
+
+        const char *tbase = "/tmp/aex_sec_extract_test";
+        char cmd[512];
+        snprintf(cmd, sizeof(cmd), "rm -rf %s && mkdir -p %s/outside && ln -s outside %s/dest_link", tbase, tbase, tbase);
+        assert(system(cmd) == 0);
+
+        /* Extracting "/" into a symlink pointing to ../outside must NOT traverse through the symlink */
+        char dest_link[256];
+        snprintf(dest_link, sizeof(dest_link), "%s/dest_link", tbase);
+        (void)aex_extract_path(fs, "/", dest_link);
+
+        char escaped_file[256];
+        snprintf(escaped_file, sizeof(escaped_file), "%s/outside/ReadMe.txt", tbase);
+        struct stat st;
+        assert(stat(escaped_file, &st) != 0);
+
+        snprintf(cmd, sizeof(cmd), "rm -rf %s", tbase);
+        (void)system(cmd);
+        aex_close(fs);
+        free(img);
+        printf("  [PASS] Extraction symlink/directory traversal hardening\n");
+    }
+
+    /* 4. Audit Regressions: HFSX Case-Sensitive KeyCompareType (chdr[51]) & Fail-Closed RW Guards */
+    {
+        size_t sz = 128U * 4096U;
+        uint8_t *img = (uint8_t *)malloc(sz);
+        build_writable_hfsplus_image(img, sz);
+
+        /* Convert to HFSX ('HX' = 0x4858) with binary case-sensitive keyCompareType = 0xBC at chdr[51] */
+        put_be16(img + 1024U, 0x4858U);
+        img[2U * 4096U + 50U] = 0x00U; /* btreeType = 0 */
+        img[2U * 4096U + 51U] = 0xBCU; /* kHFSBinaryCompare */
+        memcpy(img + sz - 1024U, img + 1024U, 512U);
+
+        rw_mem_t rwm = { img, sz };
+        aex_open_options_t rw_opts;
+        memset(&rw_opts, 0, sizeof(rw_opts));
+        rw_opts.writable = 1;
+
+        aex_t *fs = NULL;
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == 0);
+        uint64_t rino = aex_root_ino(fs);
+        uint64_t lower_ino = 0, upper_ino = 0;
+        assert(aex_create(fs, rino, "readme.txt", 0644, &lower_ino) == 0);
+        /* On case-sensitive HFSX, README.txt must NOT collide with readme.txt */
+        assert(aex_create(fs, rino, "README.txt", 0644, &upper_ino) == 0);
+        assert(lower_ino != upper_ino);
+        aex_close(fs);
+
+        /* Fail-closed -EROFS checks on APFS, Classic HFS, Backups.backupdb, and dirty-journaled HFS+ */
+        size_t apfs_sz = 16U * 4096U;
+        uint8_t *apfs_img = (uint8_t *)malloc(apfs_sz);
+        build_apfs_snapshot_image(apfs_img, apfs_sz);
+        rw_mem_t apfs_rwm = { apfs_img, apfs_sz };
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &apfs_rwm, apfs_sz, &rw_opts, &fs) == -EROFS);
+        free(apfs_img);
+
+        size_t chfs_sz = 65536U;
+        uint8_t *chfs_img = (uint8_t *)malloc(chfs_sz);
+        build_classic_hfs_image(chfs_img, chfs_sz);
+        rw_mem_t chfs_rwm = { chfs_img, chfs_sz };
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &chfs_rwm, chfs_sz, &rw_opts, &fs) == -EROFS);
+        free(chfs_img);
+
+        size_t tm_sz = 65536U;
+        uint8_t *tm_img = (uint8_t *)malloc(tm_sz);
+        build_hfsplus_time_machine_image(tm_img, tm_sz);
+        rw_mem_t tm_rwm = { tm_img, tm_sz };
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &tm_rwm, tm_sz, &rw_opts, &fs) == -EROFS);
+        free(tm_img);
+
+        /* Dirty journaled HFS+ (kHFSVolumeJournaledBit set, journal start != end) must fail with -EROFS */
+        build_writable_hfsplus_image(img, sz);
+        put_be32(img + 1024U + 4U, 0x00002100U); /* Journaled + Unmounted */
+        put_be32(img + 1024U + 12U, 4U);         /* journalInfoBlock = block 4 */
+        put_be32(img + 4U * 4096U + 0U, 0x00000001U); /* kJIJournalInFSMask */
+        put_be64(img + 4U * 4096U + 36U, 5ULL * 4096ULL); /* journal header at block 5 */
+        put_le32(img + 5U * 4096U + 0U, 0x4a4e4c78U);
+        put_le32(img + 5U * 4096U + 4U, 0x12345678U);
+        put_le64(img + 5U * 4096U + 8U, 4096ULL);  /* jstart = 4096 */
+        put_le64(img + 5U * 4096U + 16U, 8192ULL); /* jend = 8192 (dirty!) */
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == -EROFS);
+
+        /* Clean journaled HFS+ (jstart == jend) MUST succeed! */
+        put_le64(img + 5U * 4096U + 16U, 4096ULL); /* jend == jstart */
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == 0);
+        assert(aex_is_writable(fs) == 1);
+        aex_close(fs);
+        free(img);
+        printf("  [PASS] HFSX binary keyCompareType + fail-closed journal/container RW guards\n");
+    }
+
+    /* 5. Opt-in HFS+ Read-Write Support + Catalog B-Tree Leaf Split & Index Root Creation */
+    {
+        size_t sz = 128U * 4096U;
+        uint8_t *img = (uint8_t *)malloc(sz);
+        build_writable_hfsplus_image(img, sz);
+
+        rw_mem_t rwm = { img, sz };
+        aex_open_options_t rw_opts;
+        memset(&rw_opts, 0, sizeof(rw_opts));
+        rw_opts.writable = 1;
+
+        aex_t *fs = NULL;
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == 0);
+        assert(aex_is_writable(fs) == 1);
+
+        uint64_t root_ino = aex_root_ino(fs);
+        uint64_t docs_ino = 0, hello_ino = 0, sym_ino = 0, moved_ino = 0, many_ino = 0;
+        assert(aex_mkdir(fs, root_ino, "docs", 0755, &docs_ino) == 0);
+        assert(aex_create(fs, docs_ino, "hello.txt", 0644, &hello_ino) == 0);
+
+        /* Multi-block write (9000 bytes = 3 x 4096B blocks) */
+        size_t plen = 9000U;
+        uint8_t *payload = (uint8_t *)malloc(plen);
+        for (size_t i = 0; i < plen; i++) payload[i] = (uint8_t)((i * 37U + 11U) & 0xFFU);
+        size_t written = 0;
+        assert(aex_write(fs, hello_ino, 0ULL, plen, payload, &written) == 0);
+        assert(written == plen);
+
+        /* Truncate shrink to 4096B then grow to 6000B (verifying zero fill) */
+        assert(aex_truncate(fs, hello_ino, 4096ULL) == 0);
+        assert(aex_truncate(fs, hello_ino, 6000ULL) == 0);
+
+        /* Symlink, chmod, utimens, cross-directory rename, unlink, rmdir */
+        assert(aex_symlink(fs, docs_ino, "sym_target", "../moved/renamed.txt", &sym_ino) == 0);
+        assert(aex_chmod(fs, hello_ino, 0600U) == 0);
+        assert(aex_utimens(fs, hello_ino, 1700000000LL, 1700001234LL) == 0);
+        assert(aex_mkdir(fs, root_ino, "moved", 0755, &moved_ino) == 0);
+        assert(aex_rename(fs, docs_ino, "hello.txt", moved_ino, "renamed.txt") == 0);
+        assert(aex_rmdir(fs, root_ino, "docs") == -ENOTEMPTY);
+        assert(aex_unlink(fs, docs_ino, "sym_target") == 0);
+        assert(aex_rmdir(fs, root_ino, "docs") == 0);
+
+        /* Create /many + 35 files to force Catalog B-tree leaf splits & index root creation */
+        assert(aex_mkdir(fs, root_ino, "many", 0755, &many_ino) == 0);
+        for (int i = 0; i < 35; i++) {
+            char fname[32], fbody[64];
+            snprintf(fname, sizeof(fname), "item_%02d.txt", i);
+            int blen = snprintf(fbody, sizeof(fbody), "B-tree split payload #%02d", i);
+            uint64_t fino = 0;
+            assert(aex_create(fs, many_ino, fname, 0644, &fino) == 0);
+            size_t fw = 0;
+            assert(aex_write(fs, fino, 0ULL, (size_t)blen, fbody, &fw) == 0);
+            assert(fw == (size_t)blen);
+        }
+
+        assert(aex_symlink(fs, moved_ino, "shortcut", "renamed.txt", &sym_ino) == 0);
+        assert(aex_sync(fs) == 0);
+        aex_close(fs);
+
+        /* Reopen read-only and verify persisted Catalog B-tree, data fork, permissions, and symlinks */
+        assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) == 0);
+        assert(aex_is_writable(fs) == 0);
+        uint64_t check_ino = 0;
+        assert(aex_lookup_path(fs, "/docs", &check_ino) == -ENOENT);
+        assert(aex_lookup_path(fs, "/moved/renamed.txt", &check_ino) == 0);
+
+        aex_attr_t attr;
+        assert(aex_getattr(fs, check_ino, &attr) == 0);
+        assert(attr.size == 6000ULL);
+        assert((attr.mode & 0777U) == 0400U); /* read-only open masks write bits (0600 -> 0400) */
+        assert(attr.mtime_sec == 1700001234LL);
+
+        uint8_t *readback = (uint8_t *)calloc(1, 6000U);
+        size_t got = 0;
+        assert(aex_read(fs, check_ino, 0ULL, 6000U, readback, &got) == 0);
+        assert(got == 6000U);
+        assert(memcmp(readback, payload, 4096U) == 0);
+        for (size_t i = 4096U; i < 6000U; i++) assert(readback[i] == 0U);
+        free(readback);
+
+        uint64_t sc_ino = 0;
+        char ltarget[128] = "";
+        assert(aex_lookup_path(fs, "/moved/shortcut", &sc_ino) == 0);
+        assert(aex_readlink(fs, sc_ino, ltarget, sizeof(ltarget), &got) == 0);
+        assert(strcmp(ltarget, "renamed.txt") == 0);
+
+        for (int i = 0; i < 35; i++) {
+            char fpath[64], expected[64], actual[64] = "";
+            snprintf(fpath, sizeof(fpath), "/many/item_%02d.txt", i);
+            snprintf(expected, sizeof(expected), "B-tree split payload #%02d", i);
+            uint64_t fino = 0;
+            assert(aex_lookup_path(fs, fpath, &fino) == 0);
+            assert(aex_read(fs, fino, 0ULL, sizeof(actual) - 1U, actual, &got) == 0);
+            actual[got] = '\0';
+            assert(strcmp(actual, expected) == 0);
+        }
+
+        aex_close(fs);
+        free(payload);
+        free(img);
+        printf("  [PASS] HFS+ RW mutations + Catalog B-tree split + read-only verification\n");
+    }
+
 #ifdef __APPLE__
-    /* 4. Live Interoperability Check Against Real macOS hdiutil APFS & HFS+ Sparsebundle */
+    /* 6. Live Interoperability Check Against Real macOS hdiutil APFS & Journaled HFS+ (fsck_hfs -fn) */
     {
         char cmd[1024];
         const char *apfs_dmg = "/tmp/aex_real_apfs_test.dmg";
@@ -675,6 +980,69 @@ int main(void) {
             aex_close(fs);
             unlink(apfs_dmg);
             printf("  [PASS] Real macOS hdiutil-formatted GPT + APFS image verification\n");
+        }
+
+        const char *jhfs_dmg = "/tmp/aex_real_jhfs_rw_test.dmg";
+        unlink(jhfs_dmg);
+        snprintf(cmd, sizeof(cmd),
+                 "hdiutil create -size 16m -layout NONE -fs JHFS+ -volname RealJHFSPlus -type UDIF -ov %s >/dev/null 2>&1",
+                 jhfs_dmg);
+        if (system(cmd) == 0) {
+            aex_probe_info_t pinfo;
+            assert(aex_probe_path(jhfs_dmg, NULL, &pinfo) == 0);
+            assert(pinfo.primary_fs == AEX_FS_HFSPLUS);
+
+            aex_open_options_t rw_opts;
+            memset(&rw_opts, 0, sizeof(rw_opts));
+            rw_opts.writable = 1;
+
+            aex_t *fs = NULL;
+            assert(aex_open_path(jhfs_dmg, &rw_opts, &fs) == 0);
+            assert(aex_is_writable(fs) == 1);
+
+            uint64_t rino = aex_root_ino(fs);
+            uint64_t dir_ino = 0, f_ino = 0, sym_ino = 0;
+            assert(aex_mkdir(fs, rino, "Projects", 0755, &dir_ino) == 0);
+            assert(aex_create(fs, dir_ino, "notes.txt", 0644, &f_ino) == 0);
+            const char *msg = "Verified clean by macOS /sbin/fsck_hfs -fn!";
+            size_t written = 0;
+            assert(aex_write(fs, f_ino, 0ULL, strlen(msg), msg, &written) == 0);
+            assert(written == strlen(msg));
+            assert(aex_symlink(fs, dir_ino, "latest.txt", "notes.txt", &sym_ino) == 0);
+
+            for (int i = 0; i < 25; i++) {
+                char p[32], b[64];
+                snprintf(p, sizeof(p), "doc_%02d.txt", i);
+                int bl = snprintf(b, sizeof(b), "Entry %02d in real JHFS+", i);
+                uint64_t xino = 0;
+                assert(aex_create(fs, dir_ino, p, 0644, &xino) == 0);
+                assert(aex_write(fs, xino, 0ULL, (size_t)bl, b, &written) == 0);
+            }
+            assert(aex_unlink(fs, dir_ino, "doc_12.txt") == 0);
+            assert(aex_rename(fs, dir_ino, "doc_13.txt", dir_ino, "doc_13_renamed.txt") == 0);
+            assert(aex_sync(fs) == 0);
+            aex_close(fs);
+
+            snprintf(cmd, sizeof(cmd),
+                     "DEV=$(hdiutil attach -nomount %s | awk '{print $1}' | head -n1) && "
+                     "/sbin/fsck_hfs -fn \"$DEV\" >/dev/null 2>&1 ; RC=$? ; "
+                     "hdiutil detach \"$DEV\" >/dev/null 2>&1 ; exit $RC",
+                     jhfs_dmg);
+            int fsck_rc = system(cmd);
+            assert(fsck_rc == 0);
+
+            assert(aex_open_path(jhfs_dmg, NULL, &fs) == 0);
+            uint64_t check_ino = 0;
+            char rbuf[128] = "";
+            size_t got = 0;
+            assert(aex_lookup_path(fs, "/Projects/notes.txt", &check_ino) == 0);
+            assert(aex_read(fs, check_ino, 0ULL, sizeof(rbuf) - 1U, rbuf, &got) == 0);
+            assert(strcmp(rbuf, msg) == 0);
+            assert(aex_lookup_path(fs, "/Projects/doc_12.txt", &check_ino) == -ENOENT);
+            assert(aex_lookup_path(fs, "/Projects/doc_13_renamed.txt", &check_ino) == 0);
+            aex_close(fs);
+            unlink(jhfs_dmg);
+            printf("  [PASS] Real macOS Journaled HFS+ RW verified clean by /sbin/fsck_hfs -fn\n");
         }
     }
 #endif

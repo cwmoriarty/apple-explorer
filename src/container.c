@@ -32,6 +32,7 @@ typedef struct {
 #else
     int      fd;
 #endif
+    int      writable;
     uint32_t align;
     uint64_t size;
 } os_file_t;
@@ -39,37 +40,51 @@ typedef struct {
 static int os_is_directory(const char *path) {
 #ifdef _WIN32
     DWORD attr = GetFileAttributesA(path);
-    return (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) != 0);
+    return (attr != INVALID_FILE_ATTRIBUTES &&
+            (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+            (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
 #else
     struct stat st;
-    return (stat(path, &st) == 0 && S_ISDIR(st.st_mode));
+    return (lstat(path, &st) == 0 && S_ISDIR(st.st_mode));
 #endif
 }
 
 static int os_mkdir_one(const char *path) {
 #ifdef _WIN32
-    if (_mkdir(path) == 0 || errno == EEXIST) return 0;
-    return -errno;
+    if (_mkdir(path) == 0) return 0;
+    if (errno != EEXIST) return -errno;
+    DWORD attr = GetFileAttributesA(path);
+    if (attr == INVALID_FILE_ATTRIBUTES) return -ENOENT;
+    if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) return -ELOOP;
+    return 0;
 #else
-    if (mkdir(path, 0755) == 0 || errno == EEXIST) return 0;
-    return -errno;
+    if (mkdir(path, 0755) == 0) return 0;
+    if (errno != EEXIST) return -errno;
+    struct stat st;
+    if (lstat(path, &st) != 0) return -errno;
+    if (!S_ISDIR(st.st_mode)) return -ELOOP;
+    return 0;
 #endif
 }
 
-static int os_open_ro(const char *path, os_file_t *out) {
+static int os_open_ex(const char *path, int writable, os_file_t *out) {
     memset(out, 0, sizeof(*out));
 #ifdef _WIN32
     HANDLE h = CreateFileA(
         path,
-        GENERIC_READ,
+        writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         NULL,
         OPEN_EXISTING,
         FILE_ATTRIBUTE_NORMAL,
         NULL
     );
-    if (h == INVALID_HANDLE_VALUE) return -ENOENT;
+    if (h == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        return (err == ERROR_ACCESS_DENIED || err == ERROR_WRITE_PROTECT) ? -EROFS : -ENOENT;
+    }
     out->hfile = h;
+    out->writable = writable;
     out->align = 1U;
 
     LARGE_INTEGER fsz;
@@ -85,9 +100,10 @@ static int os_open_ro(const char *path, os_file_t *out) {
     }
     return 0;
 #else
-    int fd = open(path, O_RDONLY);
-    if (fd < 0) return -errno;
+    int fd = open(path, writable ? O_RDWR : O_RDONLY);
+    if (fd < 0) return (errno == EACCES || errno == EPERM || errno == EROFS) ? -EROFS : -errno;
     out->fd = fd;
+    out->writable = writable;
     out->align = 1U;
     struct stat st;
     if (fstat(fd, &st) == 0) {
@@ -115,6 +131,10 @@ static int os_open_ro(const char *path, os_file_t *out) {
     }
     return 0;
 #endif
+}
+
+static int os_open_ro(const char *path, os_file_t *out) {
+    return os_open_ex(path, 0, out);
 }
 
 static void os_close(os_file_t *f) {
@@ -186,6 +206,71 @@ static int os_pread_aligned(os_file_t *f, uint64_t off, size_t len, void *buf) {
     return 0;
 }
 
+static int os_pwrite_raw(os_file_t *f, uint64_t off, size_t len, const void *buf) {
+    if (!f->writable) return -EROFS;
+    if (len == 0) return 0;
+#ifdef _WIN32
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        OVERLAPPED ov;
+        memset(&ov, 0, sizeof(ov));
+        uint64_t cur = off + done;
+        ov.Offset = (DWORD)(cur & 0xFFFFFFFFULL);
+        ov.OffsetHigh = (DWORD)(cur >> 32);
+        DWORD chunk = (len - done > (1U << 20)) ? (1U << 20) : (DWORD)(len - done);
+        DWORD put = 0;
+        if (!WriteFile(f->hfile, src + done, chunk, &put, &ov) || put == 0) return -EIO;
+        done += (size_t)put;
+    }
+    return 0;
+#else
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t done = 0;
+    while (done < len) {
+        ssize_t w = pwrite(f->fd, src + done, len - done, (off_t)(off + done));
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -EIO;
+        }
+        if (w == 0) return -EIO;
+        done += (size_t)w;
+    }
+    return 0;
+#endif
+}
+
+static int os_pwrite_aligned(os_file_t *f, uint64_t off, size_t len, const void *buf) {
+    if (!f->writable) return -EROFS;
+    if (len == 0) return 0;
+    if (f->align <= 1U || ((off % f->align) == 0 && (len % f->align) == 0)) {
+        return os_pwrite_raw(f, off, len, buf);
+    }
+    uint64_t a_start = (off / f->align) * f->align;
+    uint64_t a_end = ((off + len + f->align - 1ULL) / f->align) * f->align;
+    size_t a_len = (size_t)(a_end - a_start);
+    uint8_t *tmp = (uint8_t *)malloc(a_len);
+    if (!tmp) return -ENOMEM;
+    size_t got = 0;
+    if (os_pread_raw(f, a_start, a_len, tmp, &got) != 0 || got != a_len) {
+        free(tmp);
+        return -EIO;
+    }
+    memcpy(tmp + (size_t)(off - a_start), buf, len);
+    int rc = os_pwrite_raw(f, a_start, a_len, tmp);
+    free(tmp);
+    return rc;
+}
+
+static int os_fsync(os_file_t *f) {
+    if (!f->writable) return 0;
+#ifdef _WIN32
+    return FlushFileBuffers(f->hfile) ? 0 : -EIO;
+#else
+    return (fsync(f->fd) == 0) ? 0 : -EIO;
+#endif
+}
+
 /* ---------------- Container Definitions (.sparsebundle, .sparseimage, UDIF .dmg) ---------------- */
 
 typedef struct {
@@ -201,9 +286,11 @@ struct aex_stream {
     uint64_t             virtual_size;
     uint32_t             band_size;
     int                  encrypted;
+    int                  writable;
 
     /* Callback IO mode */
     aex_read_fn          cb_read;
+    aex_write_fn         cb_write;
     void                *cb_ctx;
 
     /* OS file mode (raw / .dmg / .sparseimage) */
@@ -460,7 +547,7 @@ static int try_open_udif_dmg(os_file_t *f, aex_stream_t **out_stream) {
     uint64_t xml_off = aex_be64(koly + 216U);
     uint64_t xml_len = aex_be64(koly + 224U);
     uint64_t total_sectors = aex_be64(koly + 492U);
-    if (xml_len == 0 || xml_len > (16ULL << 20) || xml_off + xml_len > f->size) return -EINVAL;
+    if (xml_len == 0 || xml_len > (16ULL << 20) || xml_off > f->size || xml_len > f->size - xml_off) return -EINVAL;
 
     char *xml = (char *)calloc(1, (size_t)xml_len + 1U);
     if (!xml) return -ENOMEM;
@@ -502,7 +589,8 @@ static int try_open_udif_dmg(os_file_t *f, aex_stream_t **out_stream) {
                     uint64_t r_cnt = aex_be64(mish + roff + 16U);
                     uint64_t c_off = aex_be64(mish + roff + 24U);
                     uint64_t c_len = aex_be64(mish + roff + 32U);
-                    if (r_cnt == 0) continue;
+                    if (r_cnt == 0 || r_sec > (UINT64_MAX >> 10) || first_sec > (UINT64_MAX >> 10) ||
+                        r_cnt > (UINT64_MAX >> 10) || c_off > UINT64_MAX - data_start) continue;
                     if (runs_cnt == runs_cap) {
                         runs_cap *= 2U;
                         udif_run_t *nr = (udif_run_t *)realloc(runs, runs_cap * sizeof(udif_run_t));
@@ -540,32 +628,45 @@ static int try_open_udif_dmg(os_file_t *f, aex_stream_t **out_stream) {
     return 0;
 }
 
-int aex_stream_open_path(const char *path, const char *password, aex_stream_t **out_stream) {
+static int stream_open_path_ex(const char *path, const char *password, int writable, aex_stream_t **out_stream) {
     if (!path || !out_stream) return -EINVAL;
     *out_stream = NULL;
 
     if (os_is_directory(path)) {
+        if (writable) return -EROFS;
         return open_sparsebundle_dir(path, password, out_stream);
     }
 
     os_file_t f;
-    int rc = os_open_ro(path, &f);
+    int rc = os_open_ex(path, writable, &f);
     if (rc != 0) return rc;
 
-    if (try_open_sparseimage(&f, out_stream) == 0) return 0;
-    if (try_open_udif_dmg(&f, out_stream) == 0) return 0;
+    if (try_open_sparseimage(&f, out_stream) == 0) {
+        if (writable) { aex_stream_close(*out_stream); *out_stream = NULL; return -EROFS; }
+        return 0;
+    }
+    if (try_open_udif_dmg(&f, out_stream) == 0) {
+        if (writable) { aex_stream_close(*out_stream); *out_stream = NULL; return -EROFS; }
+        return 0;
+    }
 
     aex_stream_t *st = (aex_stream_t *)calloc(1, sizeof(aex_stream_t));
     if (!st) { os_close(&f); return -ENOMEM; }
     st->kind = AEX_CONTAINER_RAW;
     st->file = f;
     st->has_file = 1;
+    st->writable = writable;
     st->virtual_size = f.size;
 
     /* Check if raw file begins with Apple Encrypted Disk Image v2 ('encrcdsa') */
     if (f.size >= 4096ULL) {
         uint8_t hdr[4096];
         if (os_pread_aligned(&f, 0, sizeof(hdr), hdr) == 0 && memcmp(hdr, "encrcdsa", 8) == 0) {
+            if (writable) {
+                os_close(&st->file);
+                free(st);
+                return -EROFS;
+            }
             rc = try_unwrap_encrcdsa(hdr, sizeof(hdr), password, st);
             if (rc != 0) {
                 os_close(&st->file);
@@ -577,6 +678,10 @@ int aex_stream_open_path(const char *path, const char *password, aex_stream_t **
 
     *out_stream = st;
     return 0;
+}
+
+int aex_stream_open_path(const char *path, const char *password, aex_stream_t **out_stream) {
+    return stream_open_path_ex(path, password, 0, out_stream);
 }
 
 int aex_stream_open_io(aex_read_fn read_fn, void *io_ctx, uint64_t size_bytes, aex_stream_t **out_stream) {
@@ -737,7 +842,8 @@ static int stream_read_backing(aex_stream_t *st, uint64_t offset, size_t length,
 int aex_stream_read(aex_stream_t *st, uint64_t offset, size_t length, void *buffer) {
     if (!st || (!buffer && length > 0)) return -EINVAL;
     if (length == 0) return 0;
-    if (st->virtual_size > 0 && offset + length > st->virtual_size) return -EIO;
+    if (offset > UINT64_MAX - (uint64_t)length) return -EOVERFLOW;
+    if (st->virtual_size > 0 && (offset > st->virtual_size || (uint64_t)length > st->virtual_size - offset)) return -EIO;
 
     if (!st->encrypted) {
         return stream_read_backing(st, offset, length, buffer);
@@ -775,10 +881,43 @@ int aex_stream_read(aex_stream_t *st, uint64_t offset, size_t length, void *buff
     return 0;
 }
 
+int aex_stream_can_write(const aex_stream_t *st) {
+    if (!st || !st->writable || st->encrypted || st->kind != AEX_CONTAINER_RAW) return 0;
+    return (st->cb_write != NULL || (st->has_file && st->file.writable));
+}
+
+static int stream_write_raw(aex_stream_t *st, uint64_t offset, size_t length, const void *buffer) {
+    if (!aex_stream_can_write(st)) return -EROFS;
+    if (length == 0) return 0;
+    if (offset > UINT64_MAX - (uint64_t)length) return -EOVERFLOW;
+    if (st->virtual_size > 0 && (offset > st->virtual_size || (uint64_t)length > st->virtual_size - offset)) return -EIO;
+    if (st->cb_write) {
+        return st->cb_write(st->cb_ctx, offset, length, buffer);
+    }
+    return os_pwrite_aligned(&st->file, offset, length, buffer);
+}
+
 int aex_slice_read(const aex_slice_t *sl, uint64_t off, size_t len, void *buf) {
     if (!sl || !sl->parent) return -EINVAL;
-    if (sl->size > 0 && off + len > sl->size) return -EIO;
+    if (off > UINT64_MAX - (uint64_t)len) return -EOVERFLOW;
+    if (sl->size > 0 && (off > sl->size || (uint64_t)len > sl->size - off)) return -EIO;
+    if (off > UINT64_MAX - sl->offset) return -EOVERFLOW;
     return aex_stream_read(sl->parent, sl->offset + off, len, buf);
+}
+
+int aex_slice_write(const aex_slice_t *sl, uint64_t off, size_t len, const void *buf) {
+    if (!sl || !sl->parent || (!buf && len > 0)) return -EINVAL;
+    if (off > UINT64_MAX - (uint64_t)len) return -EOVERFLOW;
+    if (sl->size > 0 && (off > sl->size || (uint64_t)len > sl->size - off)) return -EIO;
+    if (off > UINT64_MAX - sl->offset) return -EOVERFLOW;
+    return stream_write_raw(sl->parent, sl->offset + off, len, buf);
+}
+
+int aex_slice_sync(const aex_slice_t *sl) {
+    if (!sl || !sl->parent) return -EINVAL;
+    if (!aex_stream_can_write(sl->parent)) return 0;
+    if (sl->parent->has_file) return os_fsync(&sl->parent->file);
+    return 0;
 }
 
 /* ---------------- Partition Discovery (GPT, APM, MBR, Whole) ---------------- */
@@ -1043,7 +1182,7 @@ int aex_probe_path(const char *path, const char *password, aex_probe_info_t *out
 
     /* Check if /Backups.backupdb exists on HFS+ */
     if (out_info->primary_fs == AEX_FS_HFSPLUS) {
-        aex_open_options_t o = { -1, -1, NULL, password };
+        aex_open_options_t o = { -1, -1, NULL, password, 0 };
         aex_t *fs = NULL;
         if (aex_open_path(path, &o, &fs) == 0) {
             uint64_t bino = 0;
@@ -1092,6 +1231,7 @@ static int open_from_stream(aex_stream_t *st, int owns_stream, const aex_open_op
     int v_idx = opts ? opts->volume_index : -1;
     const char *snap = opts ? opts->snapshot_name : NULL;
     const char *pass = opts ? opts->password : NULL;
+    int want_rw = opts ? (opts->writable != 0) : 0;
 
     aex_slice_t sl;
     aex_fs_kind_t fk = AEX_FS_UNKNOWN;
@@ -1099,6 +1239,12 @@ static int open_from_stream(aex_stream_t *st, int owns_stream, const aex_open_op
     if (rc != 0) {
         if (owns_stream) aex_stream_close(st);
         return rc;
+    }
+
+    /* APFS, Classic HFS, snapshots, and non-raw containers fail closed in read-write mode */
+    if (want_rw && (fk != AEX_FS_HFSPLUS || snap != NULL || !aex_stream_can_write(st))) {
+        if (owns_stream) aex_stream_close(st);
+        return -EROFS;
     }
 
     aex_t *h = (aex_t *)calloc(1, sizeof(aex_t));
@@ -1113,7 +1259,7 @@ static int open_from_stream(aex_stream_t *st, int owns_stream, const aex_open_op
     if (fk == AEX_FS_APFS) {
         rc = aex_apfs_open(h, v_idx, snap, pass);
     } else {
-        rc = aex_hfs_open(h);
+        rc = aex_hfs_open(h, want_rw);
     }
     if (rc != 0) {
         if (owns_stream) aex_stream_close(st);
@@ -1127,14 +1273,16 @@ static int open_from_stream(aex_stream_t *st, int owns_stream, const aex_open_op
 int aex_open_path(const char *path, const aex_open_options_t *opts, aex_t **out_fs) {
     if (!path || !out_fs) return -EINVAL;
     *out_fs = NULL;
+    int want_rw = opts ? (opts->writable != 0) : 0;
     aex_stream_t *st = NULL;
-    int rc = aex_stream_open_path(path, opts ? opts->password : NULL, &st);
+    int rc = stream_open_path_ex(path, opts ? opts->password : NULL, want_rw, &st);
     if (rc != 0) return rc;
     return open_from_stream(st, 1, opts, out_fs);
 }
 
 int aex_open_io(aex_read_fn read_fn, void *io_ctx, uint64_t size_bytes, const aex_open_options_t *opts, aex_t **out_fs) {
     if (!read_fn || !out_fs) return -EINVAL;
+    if (opts && opts->writable) return -EROFS;
     *out_fs = NULL;
     aex_stream_t *st = NULL;
     int rc = aex_stream_open_io(read_fn, io_ctx, size_bytes, &st);
@@ -1142,14 +1290,39 @@ int aex_open_io(aex_read_fn read_fn, void *io_ctx, uint64_t size_bytes, const ae
     return open_from_stream(st, 1, opts, out_fs);
 }
 
+int aex_open_io_rw(
+    aex_read_fn read_fn,
+    aex_write_fn write_fn,
+    void *io_ctx,
+    uint64_t size_bytes,
+    const aex_open_options_t *opts,
+    aex_t **out_fs
+) {
+    if (!read_fn || !out_fs) return -EINVAL;
+    *out_fs = NULL;
+    int want_rw = opts ? (opts->writable != 0) : 0;
+    if (want_rw && !write_fn) return -EROFS;
+
+    aex_stream_t *st = NULL;
+    int rc = aex_stream_open_io(read_fn, io_ctx, size_bytes, &st);
+    if (rc != 0) return rc;
+    st->cb_write = write_fn;
+    st->writable = want_rw;
+    return open_from_stream(st, 1, opts, out_fs);
+}
+
 void aex_close(aex_t *fs) {
     if (!fs) return;
+    if (fs->writable && fs->ops && fs->ops->sync_op) {
+        (void)fs->ops->sync_op(fs->priv);
+    }
     if (fs->ops && fs->ops->close_priv) fs->ops->close_priv(fs->priv);
     if (fs->owned_stream) aex_stream_close(fs->owned_stream);
     free(fs);
 }
 
 aex_fs_kind_t aex_fs_kind(const aex_t *fs) { return fs ? fs->kind : AEX_FS_UNKNOWN; }
+int aex_is_writable(const aex_t *fs) { return fs ? fs->writable : 0; }
 const char *aex_volume_name(const aex_t *fs) { return fs ? fs->vol_name : ""; }
 uint64_t aex_root_ino(const aex_t *fs) { return (fs && fs->ops) ? fs->ops->root_ino(fs->priv) : 0ULL; }
 
@@ -1220,6 +1393,100 @@ int aex_readlink(aex_t *fs, uint64_t ino, char *buffer, size_t buffer_cap, size_
     return fs->ops->readlink(fs->priv, ino, buffer, buffer_cap, out_len);
 }
 
+int aex_create(aex_t *fs, uint64_t dir_ino, const char *name, uint32_t mode, uint64_t *out_ino) {
+    if (!fs || !name || !name[0] || !out_ino) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->create) return -EROFS;
+    return fs->ops->create(fs->priv, dir_ino, name, mode, out_ino);
+}
+
+int aex_mkdir(aex_t *fs, uint64_t dir_ino, const char *name, uint32_t mode, uint64_t *out_ino) {
+    if (!fs || !name || !name[0] || !out_ino) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->mkdir_op) return -EROFS;
+    return fs->ops->mkdir_op(fs->priv, dir_ino, name, mode, out_ino);
+}
+
+int aex_symlink(aex_t *fs, uint64_t dir_ino, const char *name, const char *target, uint64_t *out_ino) {
+    if (!fs || !name || !name[0] || !target || !out_ino) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->symlink_op) return -EROFS;
+    return fs->ops->symlink_op(fs->priv, dir_ino, name, target, out_ino);
+}
+
+int aex_write(aex_t *fs, uint64_t ino, uint64_t offset, size_t length, const void *buffer, size_t *out_written) {
+    if (out_written) *out_written = 0;
+    if (!fs || (!buffer && length > 0)) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->write_data) return -EROFS;
+    return fs->ops->write_data(fs->priv, ino, offset, length, buffer, out_written);
+}
+
+int aex_truncate(aex_t *fs, uint64_t ino, uint64_t new_size) {
+    if (!fs) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->truncate_op) return -EROFS;
+    return fs->ops->truncate_op(fs->priv, ino, new_size);
+}
+
+int aex_unlink(aex_t *fs, uint64_t dir_ino, const char *name) {
+    if (!fs || !name || !name[0]) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->unlink_op) return -EROFS;
+    return fs->ops->unlink_op(fs->priv, dir_ino, name);
+}
+
+int aex_rmdir(aex_t *fs, uint64_t dir_ino, const char *name) {
+    if (!fs || !name || !name[0]) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->rmdir_op) return -EROFS;
+    return fs->ops->rmdir_op(fs->priv, dir_ino, name);
+}
+
+int aex_rename(aex_t *fs, uint64_t old_dir_ino, const char *old_name, uint64_t new_dir_ino, const char *new_name) {
+    if (!fs || !old_name || !old_name[0] || !new_name || !new_name[0]) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->rename_op) return -EROFS;
+    return fs->ops->rename_op(fs->priv, old_dir_ino, old_name, new_dir_ino, new_name);
+}
+
+int aex_chmod(aex_t *fs, uint64_t ino, uint32_t mode) {
+    if (!fs) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->chmod_op) return -EROFS;
+    return fs->ops->chmod_op(fs->priv, ino, mode);
+}
+
+int aex_utimens(aex_t *fs, uint64_t ino, int64_t atime_sec, int64_t mtime_sec) {
+    if (!fs) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->utimens_op) return -EROFS;
+    return fs->ops->utimens_op(fs->priv, ino, atime_sec, mtime_sec);
+}
+
+int aex_sync(aex_t *fs) {
+    if (!fs) return -EINVAL;
+    if (!fs->writable || !fs->ops || !fs->ops->sync_op) return 0;
+    return fs->ops->sync_op(fs->priv);
+}
+
+/* Reject absolute symlinks, backslashes, control chars, or '..' paths escaping the extraction root. */
+static int is_safe_extract_symlink(const char *target, int cur_depth) {
+    if (!target || !target[0] || target[0] == '/') return 0;
+    for (const unsigned char *p = (const unsigned char *)target; *p; p++) {
+        if (*p == '\\' || *p < 0x20U) return 0;
+    }
+    int rel_depth = cur_depth;
+    const char *p = target;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *slash = strchr(p, '/');
+        size_t len = slash ? (size_t)(slash - p) : strlen(p);
+        if (len == 1 && p[0] == '.') {
+            /* stay */
+        } else if (len == 2 && p[0] == '.' && p[1] == '.') {
+            rel_depth--;
+            if (rel_depth < 0) return 0;
+        } else {
+            rel_depth++;
+        }
+        if (!slash) break;
+        p = slash + 1;
+    }
+    return 1;
+}
+
 /* Recursive Extraction Helper */
 typedef struct {
     aex_t      *fs;
@@ -1233,7 +1500,7 @@ static int extract_node(aex_t *fs, uint64_t ino, const char *dest_path, int dept
 static int extract_dir_cb(void *user_ctx, const char *name, uint64_t ino, aex_ftype_t ftype) {
     (void)ftype;
     extract_dir_ctx_t *ec = (extract_dir_ctx_t *)user_ctx;
-    if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
+    if (!name || !name[0] || strcmp(name, ".") == 0 || strcmp(name, "..") == 0) return 0;
     /* Sanitize path separators or control chars in extracted host filename */
     char safe[256];
     size_t sp = 0;
@@ -1246,12 +1513,16 @@ static int extract_dir_cb(void *user_ctx, const char *name, uint64_t ino, aex_ft
         safe[sp++] = c;
     }
     safe[sp] = '\0';
-    if (sp == 0) return 0;
+    if (sp == 0 || strcmp(safe, ".") == 0 || strcmp(safe, "..") == 0) return 0;
 
     char child_dest[2048];
-    snprintf(child_dest, sizeof(child_dest), "%s/%s", ec->dest_dir, safe);
+    int n = snprintf(child_dest, sizeof(child_dest), "%s/%s", ec->dest_dir, safe);
+    if (n <= 0 || (size_t)n >= sizeof(child_dest)) {
+        ec->err = -ENAMETOOLONG;
+        return 1;
+    }
     int rc = extract_node(ec->fs, ino, child_dest, ec->depth + 1);
-    if (rc != 0) { ec->err = rc; return 1; }
+    if (rc != 0 && rc != -ELOOP) { ec->err = rc; return 1; }
     return 0;
 }
 
@@ -1268,6 +1539,12 @@ static int extract_node(aex_t *fs, uint64_t ino, const char *dest_path, int dept
         rc = aex_readdir(fs, ino, extract_dir_cb, &ec);
         return (rc != 0) ? rc : ec.err;
     } else if (attr.ftype == AEX_FT_REG) {
+#ifdef _WIN32
+        DWORD ex_attr = GetFileAttributesA(dest_path);
+        if (ex_attr != INVALID_FILE_ATTRIBUTES &&
+            ((ex_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (ex_attr & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+            return -ELOOP;
+        }
         FILE *fp = fopen(dest_path, "wb");
         if (!fp) return -errno;
         uint8_t *buf = (uint8_t *)malloc(65536U);
@@ -1284,11 +1561,49 @@ static int extract_node(aex_t *fs, uint64_t ino, const char *dest_path, int dept
         free(buf);
         fclose(fp);
         return 0;
+#else
+        int open_flags = O_WRONLY | O_CREAT | O_TRUNC;
+#ifdef O_NOFOLLOW
+        open_flags |= O_NOFOLLOW;
+#endif
+        int fd = open(dest_path, open_flags, 0644);
+        if (fd < 0) return (errno == ELOOP || errno == EISDIR) ? -ELOOP : -errno;
+        uint8_t *buf = (uint8_t *)malloc(65536U);
+        if (!buf) { close(fd); return -ENOMEM; }
+        uint64_t off = 0;
+        while (off < attr.size) {
+            size_t got = 0;
+            rc = aex_read(fs, ino, off, 65536U, buf, &got);
+            if (rc != 0) { free(buf); close(fd); return rc; }
+            if (got == 0) break;
+            size_t wr = 0;
+            while (wr < got) {
+                ssize_t wn = write(fd, buf + wr, got - wr);
+                if (wn < 0) {
+                    if (errno == EINTR) continue;
+                    free(buf);
+                    close(fd);
+                    return -errno;
+                }
+                wr += (size_t)wn;
+            }
+            off += got;
+        }
+        free(buf);
+        close(fd);
+        return 0;
+#endif
     } else if (attr.ftype == AEX_FT_SYMLINK) {
         char target[1024];
         size_t tlen = 0;
-        if (aex_readlink(fs, ino, target, sizeof(target), &tlen) == 0) {
+        if (aex_readlink(fs, ino, target, sizeof(target), &tlen) == 0 &&
+            is_safe_extract_symlink(target, depth > 0 ? (depth - 1) : 0)) {
 #ifdef _WIN32
+            DWORD ex_attr = GetFileAttributesA(dest_path);
+            if (ex_attr != INVALID_FILE_ATTRIBUTES &&
+                ((ex_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (ex_attr & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+                return 0;
+            }
             FILE *fp = fopen(dest_path, "wb");
             if (fp) {
                 size_t wl = strlen(target);
@@ -1296,6 +1611,8 @@ static int extract_node(aex_t *fs, uint64_t ino, const char *dest_path, int dept
                 fclose(fp);
             }
 #else
+            struct stat st;
+            if (lstat(dest_path, &st) == 0 && S_ISDIR(st.st_mode)) return 0;
             if (unlink(dest_path) != 0) { /* ignore missing target */ }
             if (symlink(target, dest_path) != 0) { /* best-effort symlink */ }
 #endif

@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.2.0}"
+VERSION="${1:-0.3.0}"
+VERSION="${VERSION//\//-}"
 VERSION_CLEAN="${VERSION#v}"
+VERSION_CLEAN="${VERSION_CLEAN//_/-}"
 case "$VERSION_CLEAN" in
   [0-9]*) DEB_VERSION="$VERSION_CLEAN" ;;
   *)      DEB_VERSION="0.0.0~${VERSION_CLEAN}" ;;
@@ -46,7 +48,7 @@ Architecture: ${DEB_ARCH}
 Depends: libc6, fuse3
 Maintainer: Chris Moriarty <1413232+cwmoriarty@users.noreply.github.com>
 Homepage: https://github.com/cwmoriarty/apple-explorer
-Description: Read-only HFS, HFS+, APFS, FileVault 2, sparsebundle, and Time Machine reader
+Description: HFS, HFS+ (with opt-in RW), APFS, FileVault 2, sparsebundle, and Time Machine driver
  Standalone C11 CLI, library, and FUSE3 /sbin/mount.<fstype> helpers (mount.apfs,
  mount.hfsplus-tm, mount.sparsebundle, mount.dmg) for mounting and extracting Apple
  volumes and Time Machine backups in user space on Linux.

@@ -11,6 +11,25 @@
 int aex_win_mount(aex_t *fs, const char *mountpoint, const char *backend);
 #endif
 
+static void print_json_str(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)(s ? s : ""); *p; p++) {
+        if (*p == '"' || *p == '\\') {
+            putchar('\\');
+            putchar((char)*p);
+        } else if (*p == '\n') {
+            fputs("\\n", stdout);
+        } else if (*p == '\r') {
+            fputs("\\r", stdout);
+        } else if (*p == '\t') {
+            fputs("\\t", stdout);
+        } else if (*p >= 0x20U) {
+            putchar((char)*p);
+        }
+    }
+    putchar('"');
+}
+
 static const char *container_name(aex_container_kind_t k) {
     switch (k) {
         case AEX_CONTAINER_SPARSEBUNDLE: return "sparsebundle";
@@ -42,9 +61,9 @@ static int ls_cb(void *user_ctx, const char *name, uint64_t ino, aex_ftype_t fty
     (void)aex_getattr(lc->fs, ino, &attr);
     const char *tstr = (ftype == AEX_FT_DIR) ? "dir" : (ftype == AEX_FT_SYMLINK) ? "lnk" : "reg";
     if (lc->as_json) {
-        printf("%s\n    {\"name\":\"%s\",\"ino\":%llu,\"type\":\"%s\",\"size\":%llu}",
-               lc->first ? "" : ",",
-               name,
+        printf("%s\n    {\"name\":", lc->first ? "" : ",");
+        print_json_str(name);
+        printf(",\"ino\":%llu,\"type\":\"%s\",\"size\":%llu}",
                (unsigned long long)ino,
                tstr,
                (unsigned long long)attr.size);
@@ -79,13 +98,14 @@ static void print_usage(const char *prog) {
         "  ls <target> [path] [--json]              List directory entries (default: /)\n"
         "  cat <target> <path>                      Write file contents to stdout\n"
         "  extract <target> <src_path> <dest_path>  Extract file, folder, or backup snapshot\n"
-        "  mount <target> <mountpoint>              Mount via WinFsp/ProjFS (Win) or FUSE3\n\n"
+        "  mount <target> <mountpoint> [--rw]       Mount via WinFsp/ProjFS (Win) or FUSE3\n\n"
         "Options:\n"
         "  --partition <N>        Select partition index explicitly\n"
         "  --volume <N>           Select APFS volume index explicitly\n"
         "  --snapshot <name>      Pin root to an APFS snapshot or Time Machine date\n"
         "  --password <pw>        Passphrase for FileVault 2 or encrypted .dmg/.sparsebundle\n"
         "  --password-stdin       Read passphrase from standard input\n"
+        "  --rw                   Enable opt-in journal-safe HFS+ read-write mode\n"
         "  --backend <mode>       Windows mount backend: auto | winfsp | projfs\n"
         "  --json                 Output structured JSON\n",
         aex_version(), prog
@@ -108,7 +128,7 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    aex_open_options_t opts = { -1, -1, NULL, NULL };
+    aex_open_options_t opts = { -1, -1, NULL, NULL, 0 };
     char pw_buf[512] = "";
     int as_json = 0;
     const char *backend = "auto";
@@ -118,6 +138,7 @@ int main(int argc, char **argv) {
     for (int i = 2; i < argc; i++) {
         const char *a = argv[i];
         if (strcmp(a, "--json") == 0) as_json = 1;
+        else if (strcmp(a, "--rw") == 0) opts.writable = 1;
         else if (strcmp(a, "--partition") == 0 && i + 1 < argc) opts.partition_index = atoi(argv[++i]);
         else if (strcmp(a, "--volume") == 0 && i + 1 < argc) opts.volume_index = atoi(argv[++i]);
         else if (strcmp(a, "--snapshot") == 0 && i + 1 < argc) opts.snapshot_name = argv[++i];
@@ -142,6 +163,10 @@ int main(int argc, char **argv) {
             fprintf(stderr, "probe failed on %s: %s\n", target, aex_strerror(rc));
             return 1;
         }
+        int hfsplus_rw_capable = (info.container_kind == AEX_CONTAINER_RAW &&
+                                  !info.container_encrypted &&
+                                  info.primary_fs == AEX_FS_HFSPLUS &&
+                                  !info.has_backups_db);
         if (as_json) {
             printf("{\n"
                    "  \"container\": \"%s\",\n"
@@ -151,20 +176,23 @@ int main(int argc, char **argv) {
                    "  \"partitions\": %u,\n"
                    "  \"volumes\": %u,\n"
                    "  \"fileSystem\": \"%s\",\n"
-                   "  \"label\": \"%s\",\n"
-                   "  \"hasBackupsDb\": %s,\n"
-                   "  \"hasApfsSnapshots\": %s\n"
-                   "}\n",
+                   "  \"label\": ",
                    container_name(info.container_kind),
                    info.container_encrypted ? "true" : "false",
                    (unsigned long long)info.virtual_size,
                    info.band_size,
                    info.partition_count,
                    info.volume_count,
-                   fs_name(info.primary_fs),
-                   info.primary_label,
+                   fs_name(info.primary_fs));
+            print_json_str(info.primary_label);
+            printf(",\n"
+                   "  \"hasBackupsDb\": %s,\n"
+                   "  \"hasApfsSnapshots\": %s,\n"
+                   "  \"canMountReadWrite\": %s\n"
+                   "}\n",
                    info.has_backups_db ? "true" : "false",
-                   info.has_apfs_snapshots ? "true" : "false");
+                   info.has_apfs_snapshots ? "true" : "false",
+                   hfsplus_rw_capable ? "true" : "false");
         } else {
             printf("Target:         %s\n", target);
             printf("  Container:    %s%s\n", container_name(info.container_kind), info.container_encrypted ? " (encrypted)" : "");
@@ -198,11 +226,13 @@ int main(int argc, char **argv) {
         if (as_json) {
             printf("[");
             for (size_t i = 0; i < cnt && i < 32U; i++) {
-                printf("%s\n  {\"index\":%u,\"scheme\":\"%s\",\"offset\":%llu,\"size\":%llu,\"fs\":\"%s\",\"name\":\"%s\"}",
+                printf("%s\n  {\"index\":%u,\"scheme\":\"%s\",\"offset\":%llu,\"size\":%llu,\"fs\":\"%s\",\"name\":",
                        i ? "," : "", parts[i].index, parts[i].scheme,
                        (unsigned long long)parts[i].offset_bytes,
                        (unsigned long long)parts[i].size_bytes,
-                       fs_name(parts[i].detected_fs), parts[i].name);
+                       fs_name(parts[i].detected_fs));
+                print_json_str(parts[i].name);
+                putchar('}');
             }
             printf("\n]\n");
         } else {
@@ -228,8 +258,10 @@ int main(int argc, char **argv) {
         if (as_json) {
             printf("[");
             for (size_t i = 0; i < cnt && i < 16U; i++) {
-                printf("%s\n  {\"index\":%u,\"kind\":\"%s\",\"name\":\"%s\",\"role\":\"%s\",\"encrypted\":%s,\"snapshots\":%u}",
-                       i ? "," : "", vols[i].index, fs_name(vols[i].kind), vols[i].name,
+                printf("%s\n  {\"index\":%u,\"kind\":\"%s\",\"name\":",
+                       i ? "," : "", vols[i].index, fs_name(vols[i].kind));
+                print_json_str(vols[i].name);
+                printf(",\"role\":\"%s\",\"encrypted\":%s,\"snapshots\":%u}",
                        vols[i].role, vols[i].is_encrypted ? "true" : "false", vols[i].snapshot_count);
             }
             printf("\n]\n");
@@ -257,9 +289,11 @@ int main(int argc, char **argv) {
         if (as_json) {
             printf("[");
             for (size_t i = 0; i < cnt && i < 128U; i++) {
-                printf("%s\n  {\"xid\":%llu,\"timestamp\":%lld,\"name\":\"%s\"}",
+                printf("%s\n  {\"xid\":%llu,\"timestamp\":%lld,\"name\":",
                        i ? "," : "", (unsigned long long)snaps[i].xid,
-                       (long long)snaps[i].timestamp_sec, snaps[i].name);
+                       (long long)snaps[i].timestamp_sec);
+                print_json_str(snaps[i].name);
+                putchar('}');
             }
             printf("\n]\n");
         } else if (cnt == 0) {

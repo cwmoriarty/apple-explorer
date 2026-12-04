@@ -31,16 +31,17 @@ jobs:
       - name: Package Linux x86_64 Tarball and DEB
         run: |
           chmod +x scripts/package-linux.sh
-          VERSION="${GITHUB_REF_NAME:-v0.2.0}"
+          VERSION="${GITHUB_REF_NAME:-v0.3.0}"
           ./scripts/package-linux.sh "$VERSION"
           shasum -a 256 apple-explorer-*-linux-x86_64.tar.gz apple-explorer_*_amd64.deb
 
       - name: Cross-Compile Portable Windows x64 GUI and CLI
         run: |
           make win32-portable
-          VERSION="${GITHUB_REF_NAME:-v0.2.0}"
-          (cd build/win32-portable && zip -r "../../apple-explorer-${VERSION}-windows-x64-portable.zip" AppleExplorer.exe apple-explorer.exe README.md LICENSE)
-          shasum -a 256 "apple-explorer-${VERSION}-windows-x64-portable.zip"
+          VERSION="${GITHUB_REF_NAME:-v0.3.0}"
+          ZIP_VER="${VERSION//\//-}"
+          (cd build/win32-portable && zip -r "../../apple-explorer-${ZIP_VER}-windows-x64-portable.zip" AppleExplorer.exe apple-explorer.exe README.md LICENSE)
+          shasum -a 256 "apple-explorer-${ZIP_VER}-windows-x64-portable.zip"
 
       - name: Upload x86_64 Linux and Windows Artifacts
         uses: actions/upload-artifact@v4
@@ -67,10 +68,17 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install FUSE3 Dependencies (ARM64)
+      - name: Install FUSE3 and Packaging Dependencies (ARM64)
         run: |
           sudo apt-get update
-          sudo apt-get install -y libfuse3-dev dpkg-dev
+          sudo apt-get install -y libfuse3-dev dpkg-dev zip curl xz-utils
+
+      - name: Install llvm-mingw Toolchain for Windows 11 ARM64
+        run: |
+          curl -fsSL https://github.com/mstorsjo/llvm-mingw/releases/download/20261202/llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64.tar.xz -o /tmp/llvm-mingw.tar.xz
+          sudo tar -xJf /tmp/llvm-mingw.tar.xz -C /opt
+          rm -f /tmp/llvm-mingw.tar.xz
+          echo "/opt/llvm-mingw-20261202-ucrt-ubuntu-22.04-aarch64/bin" >> "$GITHUB_PATH"
 
       - name: Build and Run Unit + ASan + Fuzz Suites (Linux arm64)
         run: |
@@ -82,23 +90,33 @@ jobs:
       - name: Package Linux arm64 Tarball and DEB
         run: |
           chmod +x scripts/package-linux.sh
-          VERSION="${GITHUB_REF_NAME:-v0.2.0}"
+          VERSION="${GITHUB_REF_NAME:-v0.3.0}"
           ./scripts/package-linux.sh "$VERSION"
           shasum -a 256 apple-explorer-*-linux-arm64.tar.gz apple-explorer_*_arm64.deb
 
-      - name: Upload Linux arm64 Artifacts
+      - name: Cross-Compile Portable Windows 11 ARM64 GUI and CLI
+        run: |
+          make win32-portable-arm64
+          VERSION="${GITHUB_REF_NAME:-v0.3.0}"
+          ZIP_VER="${VERSION//\//-}"
+          (cd build/win32-portable-arm64 && zip -r "../../apple-explorer-${ZIP_VER}-windows-arm64-portable.zip" AppleExplorer.exe apple-explorer.exe README.md LICENSE)
+          shasum -a 256 "apple-explorer-${ZIP_VER}-windows-arm64-portable.zip"
+
+      - name: Upload ARM64 Linux and Windows Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: apple-explorer-linux-arm64-packages
+          name: apple-explorer-arm64-packages
           path: |
+            apple-explorer-*-windows-arm64-portable.zip
             apple-explorer-*-linux-arm64.tar.gz
             apple-explorer_*_arm64.deb
 
-      - name: Attach Linux arm64 Packages to GitHub Release
+      - name: Attach ARM64 Linux and Windows Packages to GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: |
+            apple-explorer-*-windows-arm64-portable.zip
             apple-explorer-*-linux-arm64.tar.gz
             apple-explorer_*_arm64.deb
         env:

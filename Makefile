@@ -65,7 +65,7 @@ ifeq ($(ENABLE_FUSE),1)
   TARGETS += $(FUSE_BIN)
 endif
 
-.PHONY: all clean check check-asan check-fuzz win32-portable install dist
+.PHONY: all clean check check-asan check-fuzz win32-portable win32-portable-arm64 install dist
 
 all: $(TARGETS)
 
@@ -102,18 +102,31 @@ check-fuzz: | $(BUILD)
 		$(LIB_SRCS) tests/fuzz_apple_explorer.c -o $(BUILD)/fuzz_apple_explorer
 	./$(BUILD)/fuzz_apple_explorer 2500
 
-# Cross-compile standalone zero-install Windows x64 portable binaries via MinGW-w64
+# Cross-compile standalone zero-install Windows x64 and ARM64 portable binaries
 MINGW_CC ?= x86_64-w64-mingw32-gcc
+MINGW_ARM64_CC ?= aarch64-w64-mingw32-gcc
+
 win32-portable:
 	mkdir -p $(BUILD)/win32-portable
 	$(MINGW_CC) $(CPPFLAGS) -O2 -Wall -Wextra -Wno-format-truncation -std=c11 -static \
 		$(LIB_SRCS) win32/apple_explorer_win_mount.c tools/apple_explorer_cli.c \
-		-lole32 -luuid -o $(BUILD)/win32-portable/apple-explorer.exe
+		-lole32 -luuid -ladvapi32 -o $(BUILD)/win32-portable/apple-explorer.exe
 	$(MINGW_CC) $(CPPFLAGS) -O2 -Wall -Wextra -Wno-format-truncation -std=c11 -static -mwindows \
 		$(LIB_SRCS) win32/apple_explorer_gui.c \
 		-lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luuid \
 		-o $(BUILD)/win32-portable/AppleExplorer.exe
 	cp -p README.md LICENSE $(BUILD)/win32-portable/
+
+win32-portable-arm64:
+	mkdir -p $(BUILD)/win32-portable-arm64
+	$(MINGW_ARM64_CC) $(CPPFLAGS) -O2 -Wall -Wextra -std=c11 -static \
+		$(LIB_SRCS) win32/apple_explorer_win_mount.c tools/apple_explorer_cli.c \
+		-lole32 -luuid -ladvapi32 -o $(BUILD)/win32-portable-arm64/apple-explorer.exe
+	$(MINGW_ARM64_CC) $(CPPFLAGS) -O2 -Wall -Wextra -std=c11 -static -mwindows \
+		$(LIB_SRCS) win32/apple_explorer_gui.c \
+		-lcomctl32 -lcomdlg32 -lshell32 -lole32 -lgdi32 -luuid \
+		-o $(BUILD)/win32-portable-arm64/AppleExplorer.exe
+	cp -p README.md LICENSE $(BUILD)/win32-portable-arm64/
 
 install: all
 	mkdir -p "$(DESTDIR)$(PREFIX)/include" "$(DESTDIR)$(PREFIX)/lib" "$(DESTDIR)$(PREFIX)/bin"
