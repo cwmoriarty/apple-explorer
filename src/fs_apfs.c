@@ -600,8 +600,10 @@ static int parse_xattr_cb(
     if (obj_type != APFS_TYPE_XATTR || key_len < 11U || val_len < 4U) return 0;
     apfs_xattr_query_t *q = (apfs_xattr_query_t *)ctx;
     uint16_t nlen = aex_le16(key + 8U);
-    if (10U + nlen > key_len) return 0;
-    if (strncmp((const char *)(key + 10U), q->want_name, nlen) != 0) return 0;
+    if (nlen == 0 || 10U + nlen > key_len) return 0;
+    size_t wlen = strlen(q->want_name);
+    size_t cmp_len = (key[10U + nlen - 1U] == '\0') ? (size_t)(nlen - 1U) : (size_t)nlen;
+    if (cmp_len != wlen || memcmp(key + 10U, q->want_name, wlen) != 0) return 0;
 
     uint16_t xflags = aex_le16(val + 0U);
     uint16_t xdlen = aex_le16(val + 2U);
@@ -644,7 +646,7 @@ static int read_extent_cb(
     uint64_t log_off = aex_le64(key + 8U);
     uint64_t ext_len = aex_le64(val + 0U) & 0x00FFFFFFFFFFFFFFULL;
     uint64_t phys_blk = aex_le64(val + 8U);
-    if (ext_len == 0) return 0;
+    if (ext_len == 0 || ext_len > UINT64_MAX - log_off) return 0;
 
     uint64_t req_end = er->req_off + er->req_len;
     uint64_t ext_end = log_off + ext_len;
@@ -663,7 +665,9 @@ static int read_extent_cb(
         uint32_t bsz = er->ap->block_size;
         uint64_t first_b = byte_in_ext / bsz;
         uint64_t last_b = (byte_in_ext + ov_len - 1ULL) / bsz;
-        size_t nblks = (size_t)(last_b - first_b + 1ULL);
+        uint64_t nblks64 = last_b - first_b + 1ULL;
+        if (nblks64 > (64ULL << 20) / bsz) { er->err = -ENOMEM; return 1; }
+        size_t nblks = (size_t)nblks64;
         uint8_t *tmp = (uint8_t *)malloc(nblks * bsz);
         if (!tmp) { er->err = -ENOMEM; return 1; }
         int rc = aex_slice_read(&er->ap->slice, (phys_blk + first_b) * bsz, nblks * bsz, tmp);

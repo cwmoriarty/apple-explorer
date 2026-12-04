@@ -30,6 +30,11 @@ static int walk_cb(void *ctx, const char *name, uint64_t ino, aex_ftype_t ftype)
     return 0;
 }
 
+static int fuzz_write_cb(void *ctx, uint64_t off, size_t len, const void *buf) {
+    (void)ctx; (void)off; (void)len; (void)buf;
+    return 0;
+}
+
 static void fuzz_one_input(const uint8_t *data, size_t size) {
     fuzz_mem_t fm = { data, size };
     aex_stream_t *st = NULL;
@@ -44,6 +49,13 @@ static void fuzz_one_input(const uint8_t *data, size_t size) {
     if (aex_open_io(fuzz_read_cb, &fm, size, NULL, &fs) == 0) {
         uint64_t root = aex_root_ino(fs);
         (void)aex_readdir(fs, root, walk_cb, fs);
+        aex_close(fs);
+    }
+
+    aex_open_options_t rw_opts;
+    memset(&rw_opts, 0, sizeof(rw_opts));
+    rw_opts.writable = 1;
+    if (aex_open_io_rw(fuzz_read_cb, fuzz_write_cb, &fm, size, &rw_opts, &fs) == 0) {
         aex_close(fs);
     }
 }

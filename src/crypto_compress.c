@@ -815,7 +815,7 @@ int aex_decmpfs_decompress(
             for (uint32_t i = 0; i < nchunks && dpos < (size_t)orig_sz; i++) {
                 uint32_t coff = aex_le32(blk + 4U + i * 8U);
                 uint32_t clen = aex_le32(blk + 8U + i * 8U);
-                if ((size_t)coff + clen > blk_rem) { free(dst); return -EINVAL; }
+                if ((size_t)coff > blk_rem || (size_t)clen > blk_rem - (size_t)coff) { free(dst); return -EINVAL; }
                 size_t want = (size_t)orig_sz - dpos;
                 if (want > 65536U) want = 65536U;
                 size_t got = 0;
@@ -905,6 +905,50 @@ size_t aex_utf16be_to_utf8(const uint8_t *u16be, size_t char_count, char *out_ut
     }
     out_utf8[pos] = '\0';
     return pos;
+}
+
+size_t aex_utf8_to_utf16be(const char *utf8, uint8_t *out_u16be, size_t max_chars) {
+    if (!utf8 || !out_u16be || max_chars == 0) return 0;
+    const unsigned char *s = (const unsigned char *)utf8;
+    size_t count = 0;
+    while (*s && count < max_chars) {
+        uint32_t cp = 0;
+        if (*s < 0x80U) {
+            cp = *s++;
+        } else if ((*s & 0xE0U) == 0xC0U && (s[1] & 0xC0U) == 0x80U) {
+            cp = (((uint32_t)(s[0] & 0x1FU)) << 6) | (uint32_t)(s[1] & 0x3FU);
+            s += 2;
+        } else if ((*s & 0xF0U) == 0xE0U && (s[1] & 0xC0U) == 0x80U && (s[2] & 0xC0U) == 0x80U) {
+            cp = (((uint32_t)(s[0] & 0x0FU)) << 12) |
+                 (((uint32_t)(s[1] & 0x3FU)) << 6) |
+                 (uint32_t)(s[2] & 0x3FU);
+            s += 3;
+        } else if ((*s & 0xF8U) == 0xF0U && (s[1] & 0xC0U) == 0x80U &&
+                   (s[2] & 0xC0U) == 0x80U && (s[3] & 0xC0U) == 0x80U) {
+            cp = (((uint32_t)(s[0] & 0x07U)) << 18) |
+                 (((uint32_t)(s[1] & 0x3FU)) << 12) |
+                 (((uint32_t)(s[2] & 0x3FU)) << 6) |
+                 (uint32_t)(s[3] & 0x3FU);
+            s += 4;
+        } else {
+            cp = '?';
+            s++;
+        }
+        /* HFS+ swaps host ':' back to '/' on disk if encountered */
+        if (cp == ':') cp = '/';
+        if (cp < 0x10000U) {
+            aex_put_be16(out_u16be + count * 2U, (uint16_t)cp);
+            count++;
+        } else if (count + 1U < max_chars) {
+            uint32_t adj = cp - 0x10000U;
+            aex_put_be16(out_u16be + count * 2U, (uint16_t)(0xD800U + (adj >> 10)));
+            aex_put_be16(out_u16be + (count + 1U) * 2U, (uint16_t)(0xDC00U + (adj & 0x3FFU)));
+            count += 2U;
+        } else {
+            break;
+        }
+    }
+    return count;
 }
 
 size_t aex_macroman_to_utf8(const uint8_t *mac, size_t len, char *out_utf8, size_t out_cap) {

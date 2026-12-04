@@ -28,6 +28,7 @@
 #define ID_TREE_DIRS        107
 #define ID_LIST_FILES       108
 #define ID_STATUS_BAR       109
+#define ID_BTN_MOUNT_DRIVE  110
 
 typedef struct {
     char     full_path[1024];
@@ -300,7 +301,7 @@ static void open_target_with_opts(const char *path, int vol_idx, const char *sna
     }
     snprintf(g_ui.currentTarget, sizeof(g_ui.currentTarget), "%s", path);
 
-    aex_open_options_t opts = { -1, vol_idx, snap_name, g_ui.currentPassword[0] ? g_ui.currentPassword : NULL };
+    aex_open_options_t opts = { -1, vol_idx, snap_name, g_ui.currentPassword[0] ? g_ui.currentPassword : NULL, 0 };
     int rc = aex_open_path(path, &opts, &g_ui.fs);
     if (rc == -EACCES) {
         if (prompt_password(g_ui.hwndMain, g_ui.currentPassword, sizeof(g_ui.currentPassword))) {
@@ -367,11 +368,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_ui.hFont = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
 
             struct { int id; const char *label; int x; int w; } btns[] = {
-                { ID_BTN_OPEN_IMAGE,  "Open .dmg / Image...",       8,   140 },
-                { ID_BTN_OPEN_BUNDLE, "Open .sparsebundle...",      154, 148 },
-                { ID_BTN_OPEN_DISK,   "Open Physical Drive...",     308, 148 },
-                { ID_BTN_EXTRACT_SEL, "Extract Selected...",        730, 130 },
-                { ID_BTN_EXTRACT_ALL, "Extract Volume...",          866, 120 },
+                { ID_BTN_OPEN_IMAGE,  "Open .dmg / Image...",       8,   132 },
+                { ID_BTN_OPEN_BUNDLE, "Open .sparsebundle...",      144, 140 },
+                { ID_BTN_OPEN_DISK,   "Open Physical Drive...",     288, 140 },
+                { ID_BTN_MOUNT_DRIVE, "Mount Drive...",             662, 98  },
+                { ID_BTN_EXTRACT_SEL, "Extract Selected...",        764, 122 },
+                { ID_BTN_EXTRACT_ALL, "Extract Volume...",          890, 108 },
             };
             for (size_t i = 0; i < sizeof(btns)/sizeof(btns[0]); i++) {
                 HWND b = CreateWindowExA(0, "BUTTON", btns[i].label, WS_CHILD | WS_VISIBLE | BS_PUSHBUTTON,
@@ -381,7 +383,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             g_ui.hwndCombo = CreateWindowExA(0, "COMBOBOX", "",
                 WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL,
-                464, 7, 258, 240, hwnd, (HMENU)ID_CMB_VOL_SNAP, hInst, NULL);
+                434, 7, 222, 240, hwnd, (HMENU)ID_CMB_VOL_SNAP, hInst, NULL);
             SendMessageA(g_ui.hwndCombo, WM_SETFONT, (WPARAM)g_ui.hFont, TRUE);
 
             g_ui.hwndTree = CreateWindowExA(WS_EX_CLIENTEDGE, WC_TREEVIEWA, "",
@@ -469,6 +471,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                 }
+            } else if (id == ID_BTN_MOUNT_DRIVE && g_ui.fs && g_ui.currentTarget[0]) {
+                char exe_dir[MAX_PATH] = "";
+                GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir));
+                char *slash = strrchr(exe_dir, '\\');
+                if (slash) *slash = '\0';
+                char cli_exe[MAX_PATH], params[1024];
+                snprintf(cli_exe, sizeof(cli_exe), "%s\\apple-explorer.exe", exe_dir);
+                snprintf(params, sizeof(params), "mount \"%s\" * --backend winfsp", g_ui.currentTarget);
+                HINSTANCE sh = ShellExecuteA(hwnd, "open", cli_exe, params, exe_dir, SW_SHOWNORMAL);
+                if ((INT_PTR)sh <= 32) {
+                    MessageBoxA(hwnd, "Place apple-explorer.exe alongside AppleExplorer.exe and install WinFsp ('winget install WinFsp.WinFsp') to mount a drive letter.", "Mount Drive", MB_ICONINFORMATION);
+                }
             } else if (id == ID_BTN_EXTRACT_ALL && g_ui.fs) {
                 char out_dir[MAX_PATH] = "";
                 if (browse_for_folder(hwnd, "Choose destination folder to extract volume:", out_dir)) {
@@ -512,6 +526,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         }
                     }
                 }
+            } else if (nm->idFrom == ID_TREE_DIRS && nm->code == TVN_DELETEITEMA) {
+                LPNMTREEVIEWA pnmtv = (LPNMTREEVIEWA)lp;
+                free((void *)pnmtv->itemOld.lParam);
             } else if (nm->idFrom == ID_TREE_DIRS && nm->code == TVN_SELCHANGEDA) {
                 LPNMTREEVIEWA pnmtv = (LPNMTREEVIEWA)lp;
                 tree_node_data_t *nd = (tree_node_data_t *)pnmtv->itemNew.lParam;
