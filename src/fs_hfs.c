@@ -1105,7 +1105,7 @@ static int cat_alloc_bt_node(hfs_priv_t *hp, uint8_t *hdr0, uint32_t *out_nid) {
 
 static uint32_t index_rec_child(const bt_rec_t *r) {
     uint16_t klen = aex_be16(r->bytes);
-    size_t pos = 2U + ((size_t)klen + 1U) & ~(size_t)1U;
+    size_t pos = 2U + (((size_t)klen + 1U) & ~(size_t)1U);
     if (2U + klen + 4U <= r->len) pos = 2U + klen;
     if (pos + 4U > r->len) return 0;
     return aex_be32(r->bytes + pos);
