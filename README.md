@@ -15,6 +15,12 @@ Install the Debian/Ubuntu package from [Releases](https://github.com/cwmoriarty/
 sudo apt install ./apple-explorer_0.3.0_amd64.deb
 # or: brew install cwmoriarty/tap/apple-explorer
 ```
+
+> [!NOTE]
+> If Homebrew says `Refusing to load formula ... from untrusted tap`, trust the tap once, then install again:
+> ```bash
+> brew trust cwmoriarty/tap
+> ```
 Mount Mac drives directly with standard `mount`:
 ```bash
 sudo mount -t apfs /dev/sdb2 /mnt/mac -o ro,uid=1000
