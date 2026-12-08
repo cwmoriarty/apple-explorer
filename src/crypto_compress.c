@@ -431,6 +431,155 @@ int aex_aes_key_unwrap(const uint8_t *kek, size_t kek_bytes, const uint8_t *wrap
     return 0;
 }
 
+/* ---------------- Portable 3DES-EDE-CBC (FIPS 46-3, used by Apple encrcdsa v2) ---------------- */
+
+static const uint8_t k_des_ip[64] = {
+    58,50,42,34,26,18,10, 2, 60,52,44,36,28,20,12, 4,
+    62,54,46,38,30,22,14, 6, 64,56,48,40,32,24,16, 8,
+    57,49,41,33,25,17, 9, 1, 59,51,43,35,27,19,11, 3,
+    61,53,45,37,29,21,13, 5, 63,55,47,39,31,23,15, 7
+};
+
+static const uint8_t k_des_fp[64] = {
+    40, 8,48,16,56,24,64,32, 39, 7,47,15,55,23,63,31,
+    38, 6,46,14,54,22,62,30, 37, 5,45,13,53,21,61,29,
+    36, 4,44,12,52,20,60,28, 35, 3,43,11,51,19,59,27,
+    34, 2,42,10,50,18,58,26, 33, 1,41, 9,49,17,57,25
+};
+
+static const uint8_t k_des_e[48] = {
+    32, 1, 2, 3, 4, 5,  4, 5, 6, 7, 8, 9,
+     8, 9,10,11,12,13, 12,13,14,15,16,17,
+    16,17,18,19,20,21, 20,21,22,23,24,25,
+    24,25,26,27,28,29, 28,29,30,31,32, 1
+};
+
+static const uint8_t k_des_p[32] = {
+    16, 7,20,21,29,12,28,17,  1,15,23,26, 5,18,31,10,
+     2, 8,24,14,32,27, 3, 9, 19,13,30, 6,22,11, 4,25
+};
+
+static const uint8_t k_des_pc1[56] = {
+    57,49,41,33,25,17, 9,  1,58,50,42,34,26,18,
+    10, 2,59,51,43,35,27, 19,11, 3,60,52,44,36,
+    63,55,47,39,31,23,15,  7,62,54,46,38,30,22,
+    14, 6,61,53,45,37,29, 21,13, 5,28,20,12, 4
+};
+
+static const uint8_t k_des_pc2[48] = {
+    14,17,11,24, 1, 5,  3,28,15, 6,21,10,
+    23,19,12, 4,26, 8, 16, 7,27,20,13, 2,
+    41,52,31,37,47,55, 30,40,51,45,33,48,
+    44,49,39,56,34,53, 46,42,50,36,29,32
+};
+
+static const uint8_t k_des_shifts[16] = {
+    1,1,2,2,2,2,2,2, 1,2,2,2,2,2,2,1
+};
+
+static const uint8_t k_des_sbox[8][64] = {
+    { 14, 4,13, 1, 2,15,11, 8, 3,10, 6,12, 5, 9, 0, 7,
+       0,15, 7, 4,14, 2,13, 1,10, 6,12,11, 9, 5, 3, 8,
+       4, 1,14, 8,13, 6, 2,11,15,12, 9, 7, 3,10, 5, 0,
+      15,12, 8, 2, 4, 9, 1, 7, 5,11, 3,14,10, 0, 6,13 },
+    { 15, 1, 8,14, 6,11, 3, 4, 9, 7, 2,13,12, 0, 5,10,
+       3,13, 4, 7,15, 2, 8,14,12, 0, 1,10, 6, 9,11, 5,
+       0,14, 7,11,10, 4,13, 1, 5, 8,12, 6, 9, 3, 2,15,
+      13, 8,10, 1, 3,15, 4, 2,11, 6, 7,12, 0, 5,14, 9 },
+    { 10, 0, 9,14, 6, 3,15, 5, 1,13,12, 7,11, 4, 2, 8,
+      13, 7, 0, 9, 3, 4, 6,10, 2, 8, 5,14,12,11,15, 1,
+      13, 6, 4, 9, 8,15, 3, 0,11, 1, 2,12, 5,10,14, 7,
+       1,10,13, 0, 6, 9, 8, 7, 4,15,14, 3,11, 5, 2,12 },
+    {  7,13,14, 3, 0, 6, 9,10, 1, 2, 8, 5,11,12, 4,15,
+      13, 8,11, 5, 6,15, 0, 3, 4, 7, 2,12, 1,10,14, 9,
+      10, 6, 9, 0,12,11, 7,13,15, 1, 3,14, 5, 2, 8, 4,
+       3,15, 0, 6,10, 1,13, 8, 9, 4, 5,11,12, 7, 2,14 },
+    {  2,12, 4, 1, 7,10,11, 6, 8, 5, 3,15,13, 0,14, 9,
+      14,11, 2,12, 4, 7,13, 1, 5, 0,15,10, 3, 9, 8, 6,
+       4, 2, 1,11,10,13, 7, 8,15, 9,12, 5, 6, 3, 0,14,
+      11, 8,12, 7, 1,14, 2,13, 6,15, 0, 9,10, 4, 5, 3 },
+    { 12, 1,10,15, 9, 2, 6, 8, 0,13, 3, 4,14, 7, 5,11,
+      10,15, 4, 2, 7,12, 9, 5, 6, 1,13,14, 0,11, 3, 8,
+       9,14,15, 5, 2, 8,12, 3, 7, 0, 4,10, 1,13,11, 6,
+       4, 3, 2,12, 9, 5,15,10,11,14, 1, 7, 6, 0, 8,13 },
+    {  4,11, 2,14,15, 0, 8,13, 3,12, 9, 7, 5,10, 6, 1,
+      13, 0,11, 7, 4, 9, 1,10,14, 3, 5,12, 2,15, 8, 6,
+       1, 4,11,13,12, 3, 7,14,10,15, 6, 8, 0, 5, 9, 2,
+       6,11,13, 8, 1, 4,10, 7, 9, 5, 0,15,14, 2, 3,12 },
+    { 13, 2, 8, 4, 6,15,11, 1,10, 9, 3,14, 5, 0,12, 7,
+       1,15,13, 8,10, 3, 7, 4,12, 5, 6,11, 0,14, 9, 2,
+       7,11, 4, 1, 9,12,14, 2, 0, 6,10,13,15, 3, 5, 8,
+       2, 1,14, 7, 4,10, 8,13,15,12, 9, 0, 3, 5, 6,11 }
+};
+
+static uint64_t des_permute(uint64_t val, const uint8_t *tbl, int nbits, int in_bits) {
+    uint64_t out = 0;
+    for (int i = 0; i < nbits; i++) {
+        out = (out << 1) | ((val >> (in_bits - tbl[i])) & 1ULL);
+    }
+    return out;
+}
+
+static void des_key_schedule(const uint8_t key8[8], uint64_t subkeys[16]) {
+    uint64_t k64 = aex_be64(key8);
+    uint64_t cd = des_permute(k64, k_des_pc1, 56, 64);
+    uint32_t c = (uint32_t)((cd >> 28) & 0x0FFFFFFFULL);
+    uint32_t d = (uint32_t)(cd & 0x0FFFFFFFULL);
+    for (int r = 0; r < 16; r++) {
+        uint8_t s = k_des_shifts[r];
+        c = ((c << s) | (c >> (28 - s))) & 0x0FFFFFFFU;
+        d = ((d << s) | (d >> (28 - s))) & 0x0FFFFFFFU;
+        uint64_t comb = ((uint64_t)c << 28) | (uint64_t)d;
+        subkeys[r] = des_permute(comb, k_des_pc2, 48, 56);
+    }
+}
+
+static uint64_t des_crypt_block(uint64_t blk, const uint64_t subkeys[16], int decrypt) {
+    uint64_t ip = des_permute(blk, k_des_ip, 64, 64);
+    uint32_t L = (uint32_t)(ip >> 32);
+    uint32_t R = (uint32_t)(ip & 0xFFFFFFFFULL);
+    for (int r = 0; r < 16; r++) {
+        uint64_t sk = subkeys[decrypt ? (15 - r) : r];
+        uint64_t er = des_permute((uint64_t)R, k_des_e, 48, 32) ^ sk;
+        uint32_t s_out = 0;
+        for (int s = 0; s < 8; s++) {
+            uint8_t chunk = (uint8_t)((er >> (42 - s * 6)) & 0x3FU);
+            uint8_t row = (uint8_t)(((chunk & 0x20U) >> 4) | (chunk & 0x01U));
+            uint8_t col = (uint8_t)((chunk >> 1) & 0x0FU);
+            s_out = (s_out << 4) | k_des_sbox[s][row * 16U + col];
+        }
+        uint32_t f = (uint32_t)des_permute((uint64_t)s_out, k_des_p, 32, 32);
+        uint32_t next_r = L ^ f;
+        L = R;
+        R = next_r;
+    }
+    uint64_t pre = ((uint64_t)R << 32) | (uint64_t)L;
+    return des_permute(pre, k_des_fp, 64, 64);
+}
+
+int aex_3des_ede_cbc_decrypt(const uint8_t key[24], const uint8_t iv[8], const uint8_t *in, uint8_t *out, size_t len) {
+    if (!key || !iv || !in || !out || len == 0 || (len % 8U) != 0) return -EINVAL;
+    uint64_t sk1[16], sk2[16], sk3[16];
+    des_key_schedule(key + 0U, sk1);
+    des_key_schedule(key + 8U, sk2);
+    des_key_schedule(key + 16U, sk3);
+
+    uint64_t prev = aex_be64(iv);
+    for (size_t off = 0; off < len; off += 8U) {
+        uint64_t ct = aex_be64(in + off);
+        uint64_t t = des_crypt_block(ct, sk3, 1);
+        t = des_crypt_block(t, sk2, 0);
+        t = des_crypt_block(t, sk1, 1);
+        aex_put_be64(out + off, t ^ prev);
+        prev = ct;
+    }
+
+    aex_secure_zero(sk1, sizeof(sk1));
+    aex_secure_zero(sk2, sizeof(sk2));
+    aex_secure_zero(sk3, sizeof(sk3));
+    return 0;
+}
+
 /* ---------------- Portable RFC 1951 / 1950 Deflate & Zlib Decompressor ---------------- */
 
 typedef struct {
@@ -952,12 +1101,38 @@ size_t aex_utf8_to_utf16be(const char *utf8, uint8_t *out_u16be, size_t max_char
 }
 
 size_t aex_macroman_to_utf8(const uint8_t *mac, size_t len, char *out_utf8, size_t out_cap) {
+    static const uint16_t k_macroman_unicode[128] = {
+        /* 0x80..0x8F */
+        0x00C4,0x00C5,0x00C7,0x00C9,0x00D1,0x00D6,0x00DC,0x00E1,
+        0x00E0,0x00E2,0x00E4,0x00E3,0x00E5,0x00E7,0x00E9,0x00E8,
+        /* 0x90..0x9F */
+        0x00EA,0x00EB,0x00ED,0x00EC,0x00EE,0x00EF,0x00F1,0x00F3,
+        0x00F2,0x00F4,0x00F6,0x00F5,0x00FA,0x00F9,0x00FB,0x00FC,
+        /* 0xA0..0xAF */
+        0x2020,0x00B0,0x00A2,0x00A3,0x00A7,0x2022,0x00B6,0x00DF,
+        0x00AE,0x00A9,0x2122,0x00B4,0x00A8,0x2260,0x00C6,0x00D8,
+        /* 0xB0..0xBF */
+        0x221E,0x00B1,0x2264,0x2265,0x00A5,0x00B5,0x2202,0x2211,
+        0x220F,0x03C0,0x222B,0x00AA,0x00BA,0x03A9,0x00E6,0x00F8,
+        /* 0xC0..0xCF */
+        0x00BF,0x00A1,0x00AC,0x221A,0x0192,0x2248,0x2206,0x00AB,
+        0x00BB,0x2026,0x00A0,0x00C0,0x00C3,0x00D5,0x0152,0x0153,
+        /* 0xD0..0xDF */
+        0x2013,0x2014,0x201C,0x201D,0x2018,0x2019,0x00F7,0x25CA,
+        0x00FF,0x0178,0x2044,0x20AC,0x2039,0x203A,0xFB01,0xFB02,
+        /* 0xE0..0xEF */
+        0x2021,0x00B7,0x201A,0x201E,0x2030,0x00C2,0x00CA,0x00C1,
+        0x00CB,0x00C8,0x00CD,0x00CE,0x00CF,0x00CC,0x00D3,0x00D4,
+        /* 0xF0..0xFF */
+        0xF8FF,0x00D2,0x00DA,0x00DB,0x00D9,0x0131,0x02C6,0x02DC,
+        0x00AF,0x02D8,0x02D9,0x02DA,0x00B8,0x02DD,0x02DB,0x02C7
+    };
     if (!out_utf8 || out_cap == 0) return 0;
     size_t pos = 0;
     for (size_t i = 0; i < len; i++) {
         uint8_t c = mac[i];
         if (c == 0) break;
-        uint32_t cp = (c < 0x80U) ? c : (0x00A0U + (c - 0x80U));
+        uint32_t cp = (c < 0x80U) ? (uint32_t)c : (uint32_t)k_macroman_unicode[c - 0x80U];
         size_t w = encode_utf8_cp(cp, out_utf8 + pos, out_cap - 1U - pos);
         if (w == 0) break;
         pos += w;

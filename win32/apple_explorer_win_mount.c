@@ -148,6 +148,8 @@ static int split_posix_parent_base(const char *path, char *pdir, size_t pcap, ch
 
 typedef struct _FSP_FILE_SYSTEM FSP_FILE_SYSTEM;
 
+#define FSP_FSCTL_VOLUME_PARAMS_VERSION 0U
+
 typedef struct {
     UINT16 Version;
     UINT16 SectorSize;
@@ -692,7 +694,7 @@ static NTSTATUS fsp_cb_rename(
     PWSTR new_file_name,
     BOOLEAN replace_if_exists
 ) {
-    (void)fs_obj; (void)file_ctx;
+    (void)fs_obj;
     if (!aex_is_writable(g_fsp.fs)) return STATUS_MEDIA_WRITE_PROTECTED;
 
     char opath[1024], npath[1024], opdir[1024], obase[256], npdir[1024], nbase[256];
@@ -712,6 +714,10 @@ static NTSTATUS fsp_cb_rename(
         return STATUS_OBJECT_NAME_COLLISION;
     }
     if (rc == 0) rc = aex_rename(g_fsp.fs, odir, obase, ndir, nbase);
+    if (rc == 0 && file_ctx) {
+        fsp_ctx_node_t *node = (fsp_ctx_node_t *)file_ctx;
+        snprintf(node->posix_path, sizeof(node->posix_path), "%s", npath);
+    }
     LeaveCriticalSection(&g_fsp.lock);
     return errno_to_ntstatus(rc);
 }
@@ -803,6 +809,7 @@ static NTSTATUS fsp_cb_read_directory(
         UINT8 raw[sizeof(FSP_FSCTL_DIR_INFO) + 256 * sizeof(WCHAR)];
     } di_buf;
 
+    int all_emitted = 1;
     for (size_t i = start_idx; i < vec.count; i++) {
         size_t nlen_bytes = wcslen(vec.rows[i].wname) * sizeof(WCHAR);
         memset(&di_buf, 0, sizeof(FSP_FSCTL_DIR_INFO));
@@ -810,11 +817,14 @@ static NTSTATUS fsp_cb_read_directory(
         di_buf.d.FileInfo = vec.rows[i].finfo;
         memcpy(di_buf.d.FileNameBuf, vec.rows[i].wname, nlen_bytes);
         if (!g_fsp.AddDirInfo(&di_buf.d, buffer, length, pbytes_transferred)) {
+            all_emitted = 0;
             break;
         }
     }
-    /* End-of-directory sentinel when all entries fit */
-    g_fsp.AddDirInfo(NULL, buffer, length, pbytes_transferred);
+    /* End-of-directory sentinel only when all entries have been emitted */
+    if (all_emitted) {
+        g_fsp.AddDirInfo(NULL, buffer, length, pbytes_transferred);
+    }
     free(vec.rows);
     return STATUS_SUCCESS;
 }
@@ -886,7 +896,7 @@ static int mount_via_winfsp(HMODULE wf, aex_t *fs, const char *mountpoint) {
 
     FSP_FSCTL_VOLUME_PARAMS vp;
     memset(&vp, 0, sizeof(vp));
-    vp.Version = sizeof(vp);
+    vp.Version = FSP_FSCTL_VOLUME_PARAMS_VERSION;
     vp.SectorSize = 4096U;
     vp.SectorsPerAllocationUnit = 1U;
     vp.MaxComponentLength = 255U;
@@ -1012,12 +1022,17 @@ typedef struct {
     UINT32 FileAttributes;
 } PRJ_FILE_BASIC_INFO;
 
+#ifndef PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN
+#define PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN 0x00000001U
+#endif
+
 typedef struct {
     PRJ_FILE_BASIC_INFO FileBasicInfo;
     struct { UINT32 EaBufferSize; UINT32 OffsetToFirstEa; } EaInformation;
     struct { UINT32 SecurityBufferSize; UINT32 OffsetToSecurityDescriptor; } SecurityInformation;
     struct { UINT32 StreamsInfoBufferSize; UINT32 OffsetToFirstStreamInfo; } StreamsInformation;
     UINT8 VersionInfo[256];
+    UINT8 VariableData[1];
 } PRJ_PLACEHOLDER_INFO;
 
 typedef HRESULT (CALLBACK *PRJ_START_DIR_ENUM_CB)(const PRJ_CALLBACK_DATA *, const GUID *);
@@ -1172,6 +1187,8 @@ static HRESULT CALLBACK prj_get_enum(
         }
         s->populated = 1;
         s->cursor = 0;
+    } else if ((cbData->Flags & PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN) != 0U) {
+        s->cursor = 0;
     }
 
     while (s->cursor < s->count) {
@@ -1218,6 +1235,10 @@ static HRESULT CALLBACK prj_get_file_data(const PRJ_CALLBACK_DATA *cbData, UINT6
     if (aex_lookup_path(g_prj.fs, path_utf8, &ino) != 0) {
         LeaveCriticalSection(&g_prj.lock);
         return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    }
+    if (!g_prj.AllocateAlignedBuffer || !g_prj.FreeAlignedBuffer) {
+        LeaveCriticalSection(&g_prj.lock);
+        return E_NOTIMPL;
     }
     void *abuf = g_prj.AllocateAlignedBuffer(cbData->NamespaceVirtualizationContext, length);
     if (!abuf) {
@@ -1286,7 +1307,9 @@ int aex_win_mount(aex_t *fs, const char *mountpoint, const char *backend) {
     g_prj.FreeAlignedBuffer = (PFN_PrjFreeAlignedBuffer)(void *)GetProcAddress(hprj, "PrjFreeAlignedBuffer");
     g_prj.WriteFileData = (PFN_PrjWriteFileData)(void *)GetProcAddress(hprj, "PrjWriteFileData");
 
-    if (!MarkDir || !StartVirt || !StopVirt || !g_prj.FillDirEntryBuffer || !g_prj.WritePlaceholderInfo || !g_prj.WriteFileData) {
+    if (!MarkDir || !StartVirt || !StopVirt || !g_prj.FillDirEntryBuffer ||
+        !g_prj.WritePlaceholderInfo || !g_prj.WriteFileData ||
+        !g_prj.AllocateAlignedBuffer || !g_prj.FreeAlignedBuffer) {
         FreeLibrary(hprj);
         return -1;
     }

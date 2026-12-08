@@ -964,6 +964,109 @@ int main(void) {
         printf("  [PASS] HFS+ RW mutations + Catalog B-tree split + read-only verification\n");
     }
 
+    /* 5b. Phase 2 Spec & Performance Tests: MacRoman, decmpfs Multi-Chunk Cache, .sparsebundle LRU Band Cache */
+    {
+        /* MacRoman -> UTF-8 lookup table verification */
+        const uint8_t mac_in[4] = { 0x80U, 0xA9U, 0xDBU, 0xF0U };
+        char u8[32] = "";
+        size_t u8len = aex_macroman_to_utf8(mac_in, sizeof(mac_in), u8, sizeof(u8));
+        /* 0x80 -> U+00C4 (C3 84), 0xA9 -> U+00A9 (C2 A9), 0xDB -> U+20AC (E2 82 AC), 0xF0 -> U+F8FF (EF A3 BF) */
+        const uint8_t expected_u8[10] = { 0xC3,0x84, 0xC2,0xA9, 0xE2,0x82,0xAC, 0xEF,0xA3,0xBF };
+        assert(u8len == sizeof(expected_u8));
+        assert(memcmp(u8, expected_u8, sizeof(expected_u8)) == 0);
+
+        /* 3DES-EDE-CBC decrypt verification against OpenSSL vector */
+        const uint8_t tdes_key[24] = {
+            0x01,0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF,
+            0x23,0x45,0x67,0x89,0xAB,0xCD,0xEF,0x01,
+            0x45,0x67,0x89,0xAB,0xCD,0xEF,0x01,0x23
+        };
+        const uint8_t tdes_iv[8] = { 0x12,0x34,0x56,0x78,0x90,0xAB,0xCD,0xEF };
+        const uint8_t tdes_ct[24] = {
+            0x57,0xDB,0x1F,0xFD,0x36,0x6B,0x14,0x31,
+            0x7A,0x90,0x79,0x17,0xD7,0x51,0xA4,0x52,
+            0x46,0x78,0x52,0xA7,0xCC,0x6C,0x9F,0xE0
+        };
+        const char tdes_expected[25] = "AppleExplorer3DESTest!!\x01";
+        uint8_t tdes_out[24] = { 0 };
+        assert(aex_3des_ede_cbc_decrypt(tdes_key, tdes_iv, tdes_ct, tdes_out, sizeof(tdes_ct)) == 0);
+        assert(memcmp(tdes_out, tdes_expected, 24U) == 0);
+
+        /* decmpfs multi-chunk cached read (exercises cache populate + repeated slice reads + EOF) */
+        size_t sz = 65536U;
+        uint8_t *img = (uint8_t *)malloc(sz);
+        build_hfsplus_time_machine_image(img, sz);
+        aex_t *fs = NULL;
+        assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) == 0);
+        uint64_t bino = 0;
+        assert(aex_lookup_path(fs, "/Backups.backupdb/MacBookPro/2026-11-24-090000/Documents/budget.txt", &bino) == 0);
+
+        const char *want = "Recovered Time Machine Q4 Budget: $42,000";
+        size_t wlen = strlen(want);
+        char assembled[128] = "";
+        size_t off = 0;
+        while (off < wlen) {
+            size_t got = 0;
+            assert(aex_read(fs, bino, off, 7U, assembled + off, &got) == 0);
+            assert(got > 0);
+            off += got;
+        }
+        assembled[off] = '\0';
+        assert(strcmp(assembled, want) == 0);
+        /* Read past EOF returns 0 bytes */
+        size_t eof_got = 99U;
+        assert(aex_read(fs, bino, wlen + 10U, 16U, assembled, &eof_got) == 0);
+        assert(eof_got == 0U);
+        aex_close(fs);
+        free(img);
+
+        /* .sparsebundle repeated reads across 10 bands (exercises 8-slot LRU band FD cache + eviction) */
+        const char *sb_dir = "test_lru_tmp.sparsebundle";
+        const char *bands_dir = "test_lru_tmp.sparsebundle/bands";
+        MKDIR_P(sb_dir);
+        MKDIR_P(bands_dir);
+        FILE *pf = fopen("test_lru_tmp.sparsebundle/Info.plist", "wb");
+        assert(pf != NULL);
+        fprintf(pf,
+            "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+            "<plist version=\"1.0\"><dict>\n"
+            "  <key>band-size</key><integer>4096</integer>\n"
+            "  <key>size</key><integer>40960</integer>\n"
+            "</dict></plist>\n");
+        fclose(pf);
+        for (int b = 0; b < 10; b++) {
+            char bp[128];
+            snprintf(bp, sizeof(bp), "test_lru_tmp.sparsebundle/bands/%x", b);
+            FILE *bf = fopen(bp, "wb");
+            assert(bf != NULL);
+            uint8_t blk[4096];
+            memset(blk, (uint8_t)(0x30 + b), sizeof(blk));
+            assert(fwrite(blk, 1U, sizeof(blk), bf) == sizeof(blk));
+            fclose(bf);
+        }
+
+        aex_stream_t *st = NULL;
+        assert(aex_stream_open_path(sb_dir, NULL, &st) == 0);
+        for (int pass = 0; pass < 3; pass++) {
+            for (int b = 0; b < 10; b++) {
+                uint8_t rbuf[16];
+                assert(aex_stream_read(st, (uint64_t)b * 4096ULL + 128ULL, sizeof(rbuf), rbuf) == 0);
+                for (size_t k = 0; k < sizeof(rbuf); k++) assert(rbuf[k] == (uint8_t)(0x30 + b));
+            }
+        }
+        aex_stream_close(st);
+
+        for (int b = 0; b < 10; b++) {
+            char bp[128];
+            snprintf(bp, sizeof(bp), "test_lru_tmp.sparsebundle/bands/%x", b);
+            remove(bp);
+        }
+        remove("test_lru_tmp.sparsebundle/Info.plist");
+        rmdir(bands_dir);
+        rmdir(sb_dir);
+        printf("  [PASS] MacRoman table + decmpfs multi-chunk cache + .sparsebundle LRU band FD cache\n");
+    }
+
 #ifdef __APPLE__
     /* 6. Live Interoperability Check Against Real macOS hdiutil APFS & Journaled HFS+ (fsck_hfs -fn) */
     {

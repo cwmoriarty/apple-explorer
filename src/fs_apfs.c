@@ -10,6 +10,7 @@
 #define APFS_TYPE_SNAP_METADATA 1U
 #define APFS_TYPE_INODE         3U
 #define APFS_TYPE_XATTR         4U
+#define APFS_TYPE_CRYPTO_STATE  5U
 #define APFS_TYPE_FILE_EXTENT   8U
 #define APFS_TYPE_DIR_REC       9U
 
@@ -41,8 +42,15 @@ typedef struct {
     uint16_t          vol_role;
     int               case_insensitive;
     int               encrypted;
+    int               onekey;
+    uint8_t           vek_raw[32];
     aex_aes_ctx_t     vek_dec_k1;
     aex_aes_ctx_t     vek_enc_k2;
+
+    uint64_t          decmp_cache_ino;
+    uint8_t          *decmp_cache_buf;
+    size_t            decmp_cache_len;
+    int               decmp_cache_valid;
 
     apfs_snap_entry_t snaps[128];
     size_t            snap_count;
@@ -250,7 +258,7 @@ static int unwrap_apfs_filevault_vek(
     /* Parse kb_locker_t starting at byte 32 (kl_version u16, kl_nkeys u16, kl_nbytes u32, pad 8B -> entries at +48) */
     uint16_t nkeys = aex_le16(ckb + 34U);
     size_t pos = 48U;
-    uint8_t wrapped_vek[64];
+    uint8_t wrapped_vek[256];
     size_t wrapped_vek_len = 0;
     uint64_t recs_paddr = 0, recs_blocks = 0;
 
@@ -263,10 +271,32 @@ static int unwrap_apfs_filevault_vek(
 
         if (memcmp(euuid, vol_uuid, 16U) == 0) {
             if (etag == 2U && eklen >= 40U && eklen <= sizeof(wrapped_vek)) { /* KB_TAG_VOLUME_KEY */
-                /* In DER-encoded or raw wrapped VEK, last 40 bytes hold RFC 3394 wrapped 32B VEK */
-                size_t woff = (eklen > 40U && edata[eklen - 42U] == 0x04U && edata[eklen - 41U] == 40U) ? (eklen - 40U) : 0U;
-                wrapped_vek_len = (woff > 0) ? 40U : eklen;
-                memcpy(wrapped_vek, edata + woff, wrapped_vek_len);
+                const uint8_t *found_wvek = NULL;
+                for (size_t p = 0; p + 2U < eklen; ) {
+                    uint8_t tag = edata[p++];
+                    size_t tlen = edata[p++];
+                    if ((tlen & 0x80U) != 0U) {
+                        size_t nb = tlen & 0x7FU;
+                        if (nb == 0 || nb > 4U || p + nb > eklen) break;
+                        tlen = 0;
+                        for (size_t b = 0; b < nb; b++) tlen = (tlen << 8) | edata[p++];
+                    }
+                    if (p + tlen > eklen) break;
+                    if ((tag & 0x20U) != 0U) continue; /* Constructed ASN.1 tag: step inside */
+                    if ((tag == 0x04U || tag == 0x83U) && tlen == 40U) {
+                        found_wvek = edata + p;
+                        break;
+                    }
+                    p += tlen;
+                }
+                if (found_wvek) {
+                    wrapped_vek_len = 40U;
+                    memcpy(wrapped_vek, found_wvek, 40U);
+                } else {
+                    size_t woff = (eklen > 40U && edata[eklen - 42U] == 0x04U && edata[eklen - 41U] == 40U) ? (eklen - 40U) : 0U;
+                    wrapped_vek_len = (woff > 0) ? 40U : eklen;
+                    memcpy(wrapped_vek, edata + woff, wrapped_vek_len);
+                }
             } else if (etag == 3U && eklen >= 16U) { /* KB_TAG_VOLUME_UNLOCK_RECORDS (prange_t) */
                 recs_paddr = aex_le64(edata);
                 recs_blocks = aex_le64(edata + 8U);
@@ -330,7 +360,7 @@ static int unwrap_apfs_filevault_vek(
                     for (size_t b = 0; b < nb; b++) tlen = (tlen << 8) | edata[p++];
                 }
                 if (p + tlen > eklen) break;
-                if (tag == 0x30U) continue; /* SEQUENCE: step inside */
+                if ((tag & 0x20U) != 0U) continue; /* Constructed ASN.1 tag (SEQUENCE, 0xA0, 0xA3, etc.): step inside */
                 if (tag == 0x83U && tlen == 40U) wkek = edata + p;
                 else if (tag == 0x84U && tlen >= 1U && tlen <= 8U) {
                     iters = 0;
@@ -493,10 +523,18 @@ static int snap_meta_cb(
     apfs_priv_t *ap = (apfs_priv_t *)ctx;
     if (obj_type != APFS_TYPE_SNAP_METADATA || val_len < 50U || ap->snap_count >= 128U) return 0;
 
-    uint64_t sblock_paddr = aex_le64(val + 8U);
+    uint64_t sblock_oid = aex_le64(val + 8U);
     uint64_t ctime_ns = aex_le64(val + 16U);
     uint16_t nlen = aex_le16(val + 48U);
-    if (50U + nlen > val_len || sblock_paddr == 0) return 0;
+    if (50U + nlen > val_len || sblock_oid == 0) return 0;
+
+    uint64_t sblock_paddr = sblock_oid;
+    if (ap->nx_omap_tree_paddr != 0) {
+        uint64_t resolved = 0;
+        if (omap_lookup(&ap->slice, ap->block_size, ap->nx_omap_tree_paddr, sblock_oid, obj_id, &resolved) == 0 && resolved != 0) {
+            sblock_paddr = resolved;
+        }
+    }
 
     /* Read frozen APSB at sblock_paddr to resolve its root_tree_oid at snapshot xid */
     uint8_t *sbuf = (uint8_t *)malloc(ap->block_size);
@@ -647,7 +685,35 @@ static int parse_xattr_cb(
 }
 
 typedef struct {
+    int      found;
+    uint16_t key_len;
+    uint8_t  key_bytes[64];
+} apfs_crypto_query_t;
+
+static int parse_crypto_state_cb(
+    void *ctx,
+    uint64_t obj_id,
+    uint8_t obj_type,
+    const uint8_t *key,
+    uint16_t key_len,
+    const uint8_t *val,
+    uint16_t val_len
+) {
+    (void)obj_id; (void)key; (void)key_len;
+    if (obj_type != APFS_TYPE_CRYPTO_STATE || val_len < 24U) return 0;
+    apfs_crypto_query_t *cq = (apfs_crypto_query_t *)ctx;
+    uint16_t klen = aex_le16(val + 22U);
+    if (klen == 0 || klen > sizeof(cq->key_bytes) || (size_t)24U + klen > val_len) return 0;
+    cq->found = 1;
+    cq->key_len = klen;
+    memcpy(cq->key_bytes, val + 24U, klen);
+    return 1;
+}
+
+typedef struct {
     const apfs_priv_t *ap;
+    uint64_t           tree_paddr;
+    uint64_t           max_xid;
     uint64_t           req_off;
     size_t             req_len;
     uint8_t           *dst;
@@ -670,6 +736,7 @@ static int read_extent_cb(
     uint64_t log_off = aex_le64(key + 8U);
     uint64_t ext_len = aex_le64(val + 0U) & 0x00FFFFFFFFFFFFFFULL;
     uint64_t phys_blk = aex_le64(val + 8U);
+    uint64_t crypto_id = aex_le64(val + 16U);
     if (ext_len == 0 || ext_len > UINT64_MAX - log_off) return 0;
 
     uint64_t req_end = er->req_off + er->req_len;
@@ -696,7 +763,45 @@ static int read_extent_cb(
         if (!tmp) { er->err = -ENOMEM; return 1; }
         int rc = aex_slice_read(&er->ap->slice, (phys_blk + first_b) * bsz, nblks * bsz, tmp);
         if (rc == 0 && er->ap->encrypted) {
-            rc = decrypt_xts_blocks(&er->ap->vek_dec_k1, &er->ap->vek_enc_k2, phys_blk + first_b, bsz, tmp, nblks);
+            const aex_aes_ctx_t *dec_k1 = &er->ap->vek_dec_k1;
+            const aex_aes_ctx_t *enc_k2 = &er->ap->vek_enc_k2;
+            aex_aes_ctx_t file_dec_k1, file_enc_k2;
+            int has_file_key = 0;
+
+            if (crypto_id != 0ULL && !er->ap->onekey) {
+                apfs_crypto_query_t cq;
+                memset(&cq, 0, sizeof(cq));
+                (void)apfs_btree_scan_id(
+                    er->ap, er->tree_paddr, er->ap->vol_omap_tree_paddr, er->max_xid, 1,
+                    1, crypto_id, parse_crypto_state_cb, &cq, 0
+                );
+                if (cq.found) {
+                    uint8_t fkey[32];
+                    int key_ok = 0;
+                    if (cq.key_len == 40U &&
+                        aex_aes_key_unwrap(er->ap->vek_raw, 32U, cq.key_bytes, 40U, fkey) == 0) {
+                        key_ok = 1;
+                    } else if (cq.key_len == 32U) {
+                        memcpy(fkey, cq.key_bytes, 32U);
+                        key_ok = 1;
+                    }
+                    if (key_ok) {
+                        aex_aes_init_dec(&file_dec_k1, fkey, 16U);
+                        aex_aes_init_enc(&file_enc_k2, fkey + 16U, 16U);
+                        dec_k1 = &file_dec_k1;
+                        enc_k2 = &file_enc_k2;
+                        has_file_key = 1;
+                    }
+                    aex_secure_zero(fkey, sizeof(fkey));
+                    aex_secure_zero(&cq, sizeof(cq));
+                }
+            }
+
+            rc = decrypt_xts_blocks(dec_k1, enc_k2, phys_blk + first_b, bsz, tmp, nblks);
+            if (has_file_key) {
+                aex_secure_zero(&file_dec_k1, sizeof(file_dec_k1));
+                aex_secure_zero(&file_enc_k2, sizeof(file_enc_k2));
+            }
         }
         if (rc != 0) { free(tmp); er->err = rc; return 1; }
         memcpy(er->dst + dst_off, tmp + (size_t)(byte_in_ext - first_b * bsz), ov_len);
@@ -723,7 +828,7 @@ static int read_dstream_bytes(
     if ((uint64_t)length > rem) length = (size_t)rem;
     memset(buffer, 0, length);
 
-    apfs_ext_read_t er = { ap, offset, length, (uint8_t *)buffer, 0, 0 };
+    apfs_ext_read_t er = { ap, tree_paddr, max_xid, offset, length, (uint8_t *)buffer, 0, 0 };
     (void)apfs_btree_scan_id(
         ap, tree_paddr, ap->vol_omap_tree_paddr, max_xid, 1,
         1, private_id, read_extent_cb, &er, 0
@@ -849,6 +954,8 @@ static int drec_lookup_cb(
 static void apfs_close_priv(void *priv) {
     apfs_priv_t *ap = (apfs_priv_t *)priv;
     if (!ap) return;
+    free(ap->decmp_cache_buf);
+    aex_secure_zero(ap->vek_raw, sizeof(ap->vek_raw));
     aex_secure_zero(&ap->vek_dec_k1, sizeof(ap->vek_dec_k1));
     aex_secure_zero(&ap->vek_enc_k2, sizeof(ap->vek_enc_k2));
     free(ap);
@@ -1008,7 +1115,7 @@ static int apfs_read_data(
     void *buffer,
     size_t *out_read
 ) {
-    const apfs_priv_t *ap = (const apfs_priv_t *)priv;
+    apfs_priv_t *ap = (apfs_priv_t *)priv;
     if (ino == APFS_SNAP_DIR_INO || ino == APFS_BACKUPS_DIR_INO) return -EISDIR;
 
     uint64_t tree_paddr = 0, xid = 0, raw_ino = 0;
@@ -1039,8 +1146,19 @@ static int apfs_read_data(
         return read_dstream_bytes(ap, tree_paddr, xid, rq.dstream_oid, rq.dstream_size, offset, length, buffer, out_read);
     }
 
-    /* Transparent UF_COMPRESSED (com.apple.decmpfs) decompression */
+    /* Transparent UF_COMPRESSED (com.apple.decmpfs) decompression with 1-entry cache */
     if ((ii.bsd_flags & 0x20U) != 0) {
+        if (ap->decmp_cache_valid && ap->decmp_cache_ino == ino && ap->decmp_cache_buf) {
+            if (offset >= ap->decmp_cache_len) {
+                *out_read = 0;
+            } else {
+                size_t av = ap->decmp_cache_len - (size_t)offset;
+                if (av > length) av = length;
+                memcpy(buffer, ap->decmp_cache_buf + offset, av);
+                *out_read = av;
+            }
+            return 0;
+        }
         apfs_xattr_query_t xq = { "com.apple.decmpfs", NULL, 0, 0, 0, 0 };
         (void)apfs_btree_scan_id(ap, tree_paddr, ap->vol_omap_tree_paddr, xid, 1, 1, raw_ino, parse_xattr_cb, &xq, 0);
         if (xq.found && xq.out_data) {
@@ -1063,6 +1181,11 @@ static int apfs_read_data(
             free(xq.out_data);
             free(rbuf);
             if (rc == 0 && decomp) {
+                free(ap->decmp_cache_buf);
+                ap->decmp_cache_buf = decomp;
+                ap->decmp_cache_len = decomp_len;
+                ap->decmp_cache_ino = ino;
+                ap->decmp_cache_valid = 1;
                 if (offset >= decomp_len) *out_read = 0;
                 else {
                     size_t av = decomp_len - (size_t)offset;
@@ -1070,7 +1193,6 @@ static int apfs_read_data(
                     memcpy(buffer, decomp + offset, av);
                     *out_read = av;
                 }
-                free(decomp);
                 return 0;
             }
             free(decomp);
@@ -1262,6 +1384,7 @@ int aex_apfs_open(aex_t *h, int volume_index, const char *snapshot_name, const c
 
     uint64_t fs_flags = aex_le64(chosen_vbuf + 264U);
     ap->encrypted = ((fs_flags & 0x01ULL) == 0) ? 1 : 0;
+    ap->onekey = ((fs_flags & 0x08ULL) != 0) ? 1 : 0;
     if (ap->encrypted) {
         uint8_t vek[32];
         rc = unwrap_apfs_filevault_vek(ap, chosen_vbuf + 240U, password, vek);
@@ -1270,6 +1393,7 @@ int aex_apfs_open(aex_t *h, int volume_index, const char *snapshot_name, const c
             free(ap);
             return rc;
         }
+        memcpy(ap->vek_raw, vek, sizeof(ap->vek_raw));
         aex_aes_init_dec(&ap->vek_dec_k1, vek, 16U);
         aex_aes_init_enc(&ap->vek_enc_k2, vek + 16U, 16U);
         aex_secure_zero(vek, sizeof(vek));

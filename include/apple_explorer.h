@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define AEX_VERSION "0.3.0"
+#define AEX_VERSION "0.3.1"
 
 typedef enum {
     AEX_CONTAINER_RAW          = 0,

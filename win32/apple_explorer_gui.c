@@ -55,6 +55,8 @@ static struct {
     char        currentTarget[MAX_PATH];
     char        currentPassword[256];
     char        currentDirPath[1024];
+    int         currentVolIdx;
+    char        currentSnapName[256];
     aex_t      *fs;
 
     aex_volume_desc_t   vols[16];
@@ -66,6 +68,26 @@ static struct {
     size_t      row_count;
     size_t      row_cap;
 } g_ui;
+
+static void sanitize_win_filename(const char *in, char *out, size_t cap) {
+    if (!out || cap == 0) return;
+    if (!in || !in[0]) {
+        snprintf(out, cap, "_");
+        return;
+    }
+    size_t p = 0;
+    for (size_t i = 0; in[i] && p + 1U < cap; i++) {
+        unsigned char c = (unsigned char)in[i];
+        if (c < 0x20U || strchr("<>:\"/\\|?*", (int)c) != NULL) {
+            out[p++] = '_';
+        } else {
+            out[p++] = (char)c;
+        }
+    }
+    while (p > 0 && (out[p - 1U] == ' ' || out[p - 1U] == '.')) p--;
+    if (p == 0) out[p++] = '_';
+    out[p] = '\0';
+}
 
 static void set_status(const char *msg) {
     if (g_ui.hwndStatus) SendMessageA(g_ui.hwndStatus, SB_SETTEXTA, 0, (LPARAM)msg);
@@ -154,8 +176,10 @@ static int prompt_password(HWND parent, char *out_pw, size_t cap) {
             SendMessageA(dlg, WM_COMMAND, IDOK, 0);
             continue;
         }
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+        if (!IsDialogMessageA(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
     }
     EnableWindow(parent, TRUE);
     SetForegroundWindow(parent);
@@ -300,6 +324,9 @@ static void open_target_with_opts(const char *path, int vol_idx, const char *sna
         g_ui.fs = NULL;
     }
     snprintf(g_ui.currentTarget, sizeof(g_ui.currentTarget), "%s", path);
+    g_ui.currentVolIdx = vol_idx;
+    if (snap_name && snap_name[0]) snprintf(g_ui.currentSnapName, sizeof(g_ui.currentSnapName), "%s", snap_name);
+    else g_ui.currentSnapName[0] = '\0';
 
     aex_open_options_t opts = { -1, vol_idx, snap_name, g_ui.currentPassword[0] ? g_ui.currentPassword : NULL, 0 };
     int rc = aex_open_path(path, &opts, &g_ui.fs);
@@ -476,9 +503,18 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 GetModuleFileNameA(NULL, exe_dir, sizeof(exe_dir));
                 char *slash = strrchr(exe_dir, '\\');
                 if (slash) *slash = '\0';
-                char cli_exe[MAX_PATH], params[1024];
+                char cli_exe[MAX_PATH], params[1536];
                 snprintf(cli_exe, sizeof(cli_exe), "%s\\apple-explorer.exe", exe_dir);
-                snprintf(params, sizeof(params), "mount \"%s\" * --backend winfsp", g_ui.currentTarget);
+                size_t plen = (size_t)snprintf(params, sizeof(params), "mount \"%s\" * --backend winfsp", g_ui.currentTarget);
+                if (g_ui.currentVolIdx >= 0 && plen < sizeof(params)) {
+                    plen += (size_t)snprintf(params + plen, sizeof(params) - plen, " --volume %d", g_ui.currentVolIdx);
+                }
+                if (g_ui.currentSnapName[0] && plen < sizeof(params)) {
+                    plen += (size_t)snprintf(params + plen, sizeof(params) - plen, " --snapshot \"%s\"", g_ui.currentSnapName);
+                }
+                if (aex_is_writable(g_ui.fs) && plen < sizeof(params)) {
+                    (void)snprintf(params + plen, sizeof(params) - plen, " --rw");
+                }
                 HINSTANCE sh = ShellExecuteA(hwnd, "open", cli_exe, params, exe_dir, SW_SHOWNORMAL);
                 if ((INT_PTR)sh <= 32) {
                     MessageBoxA(hwnd, "Place apple-explorer.exe alongside AppleExplorer.exe and install WinFsp ('winget install WinFsp.WinFsp') to mount a drive letter.", "Mount Drive", MB_ICONINFORMATION);
@@ -499,10 +535,11 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 } else {
                     char out_dir[MAX_PATH] = "";
                     if (browse_for_folder(hwnd, "Choose destination folder:", out_dir)) {
-                        char src[1400], dst[1400];
+                        char src[1400], dst[1400], safe_name[256];
                         if (strcmp(g_ui.currentDirPath, "/") == 0) snprintf(src, sizeof(src), "/%s", g_ui.rows[sel].name);
                         else snprintf(src, sizeof(src), "%s/%s", g_ui.currentDirPath, g_ui.rows[sel].name);
-                        snprintf(dst, sizeof(dst), "%s\\%s", out_dir, g_ui.rows[sel].name);
+                        sanitize_win_filename(g_ui.rows[sel].name, safe_name, sizeof(safe_name));
+                        snprintf(dst, sizeof(dst), "%s\\%s", out_dir, safe_name);
                         int rc = aex_extract_path(g_ui.fs, src, dst);
                         if (rc == 0) MessageBoxA(hwnd, "Extraction completed.", "Apple Explorer", MB_ICONINFORMATION);
                         else MessageBoxA(hwnd, aex_strerror(rc), "Extraction Error", MB_ICONERROR);
@@ -576,6 +613,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShowC
     );
     ShowWindow(g_ui.hwndMain, nShowCmd);
 
+    g_ui.currentVolIdx = -1;
     if (lpCmdLine && lpCmdLine[0]) {
         /* Strip quotes if path passed via drag-drop onto AppleExplorer.exe */
         char arg[MAX_PATH];
@@ -589,8 +627,10 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShowC
 
     MSG msg;
     while (GetMessageA(&msg, NULL, 0, 0)) {
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+        if (!IsDialogMessageA(g_ui.hwndMain, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageA(&msg);
+        }
     }
     CoUninitialize();
     return 0;
