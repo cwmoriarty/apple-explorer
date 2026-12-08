@@ -78,6 +78,12 @@ static int ls_cb(void *user_ctx, const char *name, uint64_t ino, aex_ftype_t fty
     return 0;
 }
 
+static void aex_secure_zero(void *p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    while (n--) *vp++ = 0U;
+}
+
 static void read_stdin_line(char *buf, size_t cap) {
     buf[0] = '\0';
     if (fgets(buf, (int)cap, stdin)) {
@@ -151,6 +157,7 @@ int main(int argc, char **argv) {
     }
 
     if (npos < 1) {
+        aex_secure_zero(pw_buf, sizeof(pw_buf));
         print_usage(argv[0]);
         return 1;
     }
@@ -159,14 +166,12 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "probe") == 0) {
         aex_probe_info_t info;
         int rc = aex_probe_path(target, opts.password, &info);
+        aex_secure_zero(pw_buf, sizeof(pw_buf));
         if (rc != 0) {
             fprintf(stderr, "probe failed on %s: %s\n", target, aex_strerror(rc));
             return 1;
         }
-        int hfsplus_rw_capable = (info.container_kind == AEX_CONTAINER_RAW &&
-                                  !info.container_encrypted &&
-                                  info.primary_fs == AEX_FS_HFSPLUS &&
-                                  !info.has_backups_db);
+        int hfsplus_rw_capable = info.can_mount_rw;
         if (as_json) {
             printf("{\n"
                    "  \"container\": \"%s\",\n"
@@ -211,6 +216,7 @@ int main(int argc, char **argv) {
     if (strcmp(cmd, "partitions") == 0) {
         aex_stream_t *st = NULL;
         int rc = aex_stream_open_path(target, opts.password, &st);
+        aex_secure_zero(pw_buf, sizeof(pw_buf));
         if (rc != 0) {
             fprintf(stderr, "failed to open %s: %s\n", target, aex_strerror(rc));
             return 1;
@@ -251,6 +257,7 @@ int main(int argc, char **argv) {
         aex_volume_desc_t vols[16];
         size_t cnt = 0;
         int rc = aex_list_volumes_path(target, opts.password, vols, 16U, &cnt);
+        aex_secure_zero(pw_buf, sizeof(pw_buf));
         if (rc != 0) {
             fprintf(stderr, "failed to list volumes on %s: %s\n", target, aex_strerror(rc));
             return 1;
@@ -277,6 +284,7 @@ int main(int argc, char **argv) {
 
     aex_t *fs = NULL;
     int rc = aex_open_path(target, &opts, &fs);
+    aex_secure_zero(pw_buf, sizeof(pw_buf));
     if (rc != 0) {
         fprintf(stderr, "failed to open filesystem on %s: %s\n", target, aex_strerror(rc));
         return 1;

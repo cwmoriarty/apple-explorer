@@ -344,6 +344,12 @@ static const struct fuse_operations k_ops = {
     .destroy  = aex_fuse_destroy,
 };
 
+static void aex_secure_zero(void *p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    while (n--) *vp++ = 0U;
+}
+
 static void filter_mount_options(
     const char *raw_opts,
     aex_open_options_t *open_opts,
@@ -376,6 +382,9 @@ static void filter_mount_options(
             open_opts->snapshot_name = snap_buf;
         } else if (strcmp(tok, "allow_other") == 0 ||
                    strcmp(tok, "default_permissions") == 0 ||
+                   strcmp(tok, "nosuid") == 0 ||
+                   strcmp(tok, "nodev") == 0 ||
+                   strcmp(tok, "noexec") == 0 ||
                    strncmp(tok, "fsname=", 7) == 0 ||
                    strncmp(tok, "subtype=", 8) == 0 ||
                    strncmp(tok, "volname=", 8) == 0) {
@@ -440,9 +449,11 @@ int main(int argc, char **argv) {
         } else if (strncmp(a, "-o", 2) == 0 && a[2] != '\0') {
             filter_mount_options(a + 2, &opts, snap_buf, sizeof(snap_buf), extra_opts, sizeof(extra_opts));
         } else if (strcmp(a, "--version") == 0 || strcmp(a, "-V") == 0) {
+            aex_secure_zero(pw_buf, sizeof(pw_buf));
             printf("apple-explorer-mount %s\n", aex_version());
             return 0;
         } else if (strcmp(a, "--help") == 0 || strcmp(a, "-h") == 0) {
+            aex_secure_zero(pw_buf, sizeof(pw_buf));
             printf("Usage: %s [-f|--foreground] [--rw] [--volume N] [--snapshot name] [--password-stdin] [-o opts] <target> <mountpoint>\n", argv[0]);
             return 0;
         } else if (a[0] != '-') {
@@ -452,12 +463,13 @@ int main(int argc, char **argv) {
     }
 
     if (!target || !mountpoint) {
+        aex_secure_zero(pw_buf, sizeof(pw_buf));
         fprintf(stderr, "Usage: %s [-f|--foreground] [--rw] [--volume N] [--snapshot name] [--password-stdin] [-o opts] <target> <mountpoint>\n", argv[0]);
         return 1;
     }
 
     int rc = aex_open_path(target, &opts, &g_state.fs);
-    memset(pw_buf, 0, sizeof(pw_buf));
+    aex_secure_zero(pw_buf, sizeof(pw_buf));
     if (rc != 0) {
         fprintf(stderr, "%s: failed to open %s: %s\n", argv[0], target, aex_strerror(rc));
         return 1;
