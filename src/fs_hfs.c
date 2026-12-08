@@ -101,7 +101,22 @@ typedef struct {
     hfs_cat_item_t *items;
     size_t          item_count;
     size_t          item_cap;
+
+    /* 1-entry decmpfs decompressed file cache */
+    uint64_t        decmp_cache_ino;
+    uint8_t        *decmp_cache_buf;
+    size_t          decmp_cache_len;
+    int             decmp_cache_valid;
 } hfs_priv_t;
+
+static void hfs_invalidate_decmp_cache(hfs_priv_t *hp) {
+    if (!hp) return;
+    free(hp->decmp_cache_buf);
+    hp->decmp_cache_buf = NULL;
+    hp->decmp_cache_len = 0;
+    hp->decmp_cache_ino = 0;
+    hp->decmp_cache_valid = 0;
+}
 
 static int64_t mac_to_unix_time(uint32_t mac_sec) {
     if (mac_sec == 0) return 0;
@@ -1929,6 +1944,9 @@ static int hfs_remove_entry(hfs_priv_t *hp, uint64_t dir_ino, const char *name, 
     if (rc != 0) return rc;
 
     if (victim->rec_type == 2U) {
+        if (hp->decmp_cache_valid && hp->decmp_cache_ino == (uint64_t)victim->cnid) {
+            hfs_invalidate_decmp_cache(hp);
+        }
         shrink_fork_to_blocks(hp, &victim->data_fork, 0U);
         shrink_fork_to_blocks(hp, &victim->rsrc_fork, 0U);
     }
@@ -2056,6 +2074,7 @@ static int hfs_utimens_op(void *priv, uint64_t ino, int64_t atime_sec, int64_t m
 static void hfs_close_priv(void *priv) {
     hfs_priv_t *hp = (hfs_priv_t *)priv;
     if (!hp) return;
+    hfs_invalidate_decmp_cache(hp);
     free(hp->alloc_bitmap);
     free(hp->items);
     free(hp);
@@ -2167,7 +2186,7 @@ static int hfs_read_data(
     void *buffer,
     size_t *out_read
 ) {
-    const hfs_priv_t *hp = (const hfs_priv_t *)priv;
+    hfs_priv_t *hp = (hfs_priv_t *)priv;
     const hfs_cat_item_t *it = resolve_ino(hp, ino);
     if (!it) return -ENOENT;
     if (it->rec_type == 1U) return -EISDIR;
@@ -2177,6 +2196,17 @@ static int hfs_read_data(
     }
 
     if (!hp->is_classic && (it->owner_flags & 0x20U) != 0) {
+        if (hp->decmp_cache_valid && hp->decmp_cache_ino == ino && hp->decmp_cache_buf) {
+            if (offset >= hp->decmp_cache_len) {
+                *out_read = 0;
+            } else {
+                size_t avail = hp->decmp_cache_len - (size_t)offset;
+                if (avail > length) avail = length;
+                memcpy(buffer, hp->decmp_cache_buf + (size_t)offset, avail);
+                *out_read = avail;
+            }
+            return 0;
+        }
         uint8_t *xa = NULL;
         size_t xalen = 0;
         if (lookup_hfsplus_xattr(hp, it->cnid, "com.apple.decmpfs", &xa, &xalen) == 0) {
@@ -2192,6 +2222,11 @@ static int hfs_read_data(
             free(xa);
             free(rbuf);
             if (rc == 0 && decomp) {
+                hfs_invalidate_decmp_cache(hp);
+                hp->decmp_cache_buf = decomp;
+                hp->decmp_cache_len = decomp_len;
+                hp->decmp_cache_ino = ino;
+                hp->decmp_cache_valid = 1;
                 if (offset >= decomp_len) {
                     *out_read = 0;
                 } else {
@@ -2200,7 +2235,6 @@ static int hfs_read_data(
                     memcpy(buffer, decomp + (size_t)offset, avail);
                     *out_read = avail;
                 }
-                free(decomp);
                 return 0;
             }
             free(decomp);

@@ -116,6 +116,7 @@ int aex_aes_xts_decrypt_sector(
     size_t sector_bytes
 );
 int aex_aes_key_unwrap(const uint8_t *kek, size_t kek_bytes, const uint8_t *wrapped, size_t wrapped_len, uint8_t *out_plain);
+int aex_3des_ede_cbc_decrypt(const uint8_t key[24], const uint8_t iv[8], const uint8_t *in, uint8_t *out, size_t len);
 
 /* Decompression Primitives (crypto_compress.c) */
 int aex_zlib_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len);
