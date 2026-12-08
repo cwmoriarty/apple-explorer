@@ -11,6 +11,7 @@
 #include <windows.h>
 #include <winioctl.h>
 #include <direct.h>
+#include <wchar.h>
 #else
 #include <fcntl.h>
 #include <sys/ioctl.h>
@@ -37,9 +38,27 @@ typedef struct {
     uint64_t size;
 } os_file_t;
 
+#ifdef _WIN32
+static wchar_t *os_utf8_to_wide(const char *s) {
+    if (!s) return NULL;
+    int need = MultiByteToWideChar(CP_UTF8, 0, s, -1, NULL, 0);
+    if (need <= 0) return NULL;
+    wchar_t *w = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+    if (!w) return NULL;
+    if (MultiByteToWideChar(CP_UTF8, 0, s, -1, w, need) <= 0) {
+        free(w);
+        return NULL;
+    }
+    return w;
+}
+#endif
+
 static int os_is_directory(const char *path) {
 #ifdef _WIN32
-    DWORD attr = GetFileAttributesA(path);
+    wchar_t *wpath = os_utf8_to_wide(path);
+    if (!wpath) return 0;
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
     return (attr != INVALID_FILE_ATTRIBUTES &&
             (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
             (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0);
@@ -51,9 +70,13 @@ static int os_is_directory(const char *path) {
 
 static int os_mkdir_one(const char *path) {
 #ifdef _WIN32
-    if (_mkdir(path) == 0) return 0;
-    if (errno != EEXIST) return -errno;
-    DWORD attr = GetFileAttributesA(path);
+    wchar_t *wpath = os_utf8_to_wide(path);
+    if (!wpath) return -EINVAL;
+    if (_wmkdir(wpath) == 0) { free(wpath); return 0; }
+    int err = errno;
+    if (err != EEXIST) { free(wpath); return -err; }
+    DWORD attr = GetFileAttributesW(wpath);
+    free(wpath);
     if (attr == INVALID_FILE_ATTRIBUTES) return -ENOENT;
     if ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) return -ELOOP;
     return 0;
@@ -70,8 +93,10 @@ static int os_mkdir_one(const char *path) {
 static int os_open_ex(const char *path, int writable, os_file_t *out) {
     memset(out, 0, sizeof(*out));
 #ifdef _WIN32
-    HANDLE h = CreateFileA(
-        path,
+    wchar_t *wpath = os_utf8_to_wide(path);
+    if (!wpath) return -EINVAL;
+    HANDLE h = CreateFileW(
+        wpath,
         writable ? (GENERIC_READ | GENERIC_WRITE) : GENERIC_READ,
         FILE_SHARE_READ | FILE_SHARE_WRITE,
         NULL,
@@ -79,6 +104,7 @@ static int os_open_ex(const char *path, int writable, os_file_t *out) {
         FILE_ATTRIBUTE_NORMAL,
         NULL
     );
+    free(wpath);
     if (h == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
         return (err == ERROR_ACCESS_DENIED || err == ERROR_WRITE_PROTECT) ? -EROFS : -ENOENT;
@@ -1692,12 +1718,16 @@ static int extract_node(aex_t *fs, uint64_t ino, const char *dest_path, int dept
         return (rc != 0) ? rc : ec.err;
     } else if (attr.ftype == AEX_FT_REG) {
 #ifdef _WIN32
-        DWORD ex_attr = GetFileAttributesA(dest_path);
+        wchar_t *wdest = os_utf8_to_wide(dest_path);
+        if (!wdest) return -EINVAL;
+        DWORD ex_attr = GetFileAttributesW(wdest);
         if (ex_attr != INVALID_FILE_ATTRIBUTES &&
             ((ex_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (ex_attr & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
+            free(wdest);
             return -ELOOP;
         }
-        FILE *fp = fopen(dest_path, "wb");
+        FILE *fp = _wfopen(wdest, L"wb");
+        free(wdest);
         if (!fp) return -errno;
         uint8_t *buf = (uint8_t *)malloc(65536U);
         if (!buf) { fclose(fp); return -ENOMEM; }
@@ -1751,16 +1781,19 @@ static int extract_node(aex_t *fs, uint64_t ino, const char *dest_path, int dept
         if (aex_readlink(fs, ino, target, sizeof(target), &tlen) == 0 &&
             is_safe_extract_symlink(target, depth > 0 ? (depth - 1) : 0)) {
 #ifdef _WIN32
-            DWORD ex_attr = GetFileAttributesA(dest_path);
-            if (ex_attr != INVALID_FILE_ATTRIBUTES &&
-                ((ex_attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0 || (ex_attr & FILE_ATTRIBUTE_DIRECTORY) != 0)) {
-                return 0;
-            }
-            FILE *fp = fopen(dest_path, "wb");
-            if (fp) {
-                size_t wl = strlen(target);
-                if (fwrite(target, 1U, wl, fp) != wl) { /* best-effort symlink stub */ }
-                fclose(fp);
+            wchar_t *wdest = os_utf8_to_wide(dest_path);
+            if (wdest) {
+                DWORD ex_attr = GetFileAttributesW(wdest);
+                if (ex_attr == INVALID_FILE_ATTRIBUTES ||
+                    ((ex_attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0 && (ex_attr & FILE_ATTRIBUTE_DIRECTORY) == 0)) {
+                    FILE *fp = _wfopen(wdest, L"wb");
+                    if (fp) {
+                        size_t wl = strlen(target);
+                        if (fwrite(target, 1U, wl, fp) != wl) { /* best-effort symlink stub */ }
+                        fclose(fp);
+                    }
+                }
+                free(wdest);
             }
 #else
             struct stat st;
