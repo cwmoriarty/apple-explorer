@@ -972,8 +972,9 @@ static int cat_write_node(const hfs_priv_t *hp, uint32_t nid, const uint8_t *buf
     return write_fork_bytes(hp, &hp->catalog_file, (uint64_t)nid * hp->cat_node_size, hp->cat_node_size, buf);
 }
 
-static int unpack_bt_node(const uint8_t *nbuf, uint16_t nsz, bt_rec_t *out_recs, uint16_t *out_cnt) {
+static int unpack_bt_node(const uint8_t *nbuf, uint16_t nsz, bt_rec_t *out_recs, uint16_t max_recs, uint16_t *out_cnt) {
     uint16_t nrecs = aex_be16(nbuf + 10U);
+    if (nrecs > max_recs) return -E2BIG;
     if (14U + 2U * ((size_t)nrecs + 1U) > nsz) return -EIO;
     for (uint16_t r = 0; r < nrecs; r++) {
         uint16_t roff = aex_be16(nbuf + nsz - 2U * (r + 1U));
@@ -982,7 +983,10 @@ static int unpack_bt_node(const uint8_t *nbuf, uint16_t nsz, bt_rec_t *out_recs,
             /* Tolerate synthetic images that omitted the trailing free-space offset */
             next_off = (uint16_t)(nsz - 2U * (nrecs + 1U));
         }
-        if (roff < 14U || next_off < roff || next_off > nsz - 2U * (nrecs + 1U)) return -EIO;
+        if (roff < 14U || next_off < roff || next_off > nsz - 2U * (nrecs + 1U)) {
+            for (uint16_t k = 0; k < r; k++) free(out_recs[k].bytes);
+            return -EIO;
+        }
         uint16_t rlen = (uint16_t)(next_off - roff);
         out_recs[r].bytes = (uint8_t *)malloc(rlen ? rlen : 1U);
         if (!out_recs[r].bytes) {
@@ -1030,10 +1034,12 @@ static int pack_bt_node(uint8_t *nbuf, uint16_t nsz, const bt_rec_t *recs, uint1
 
 static int make_index_rec(const hfs_priv_t *hp, const uint8_t *leaf_key, uint32_t child_nid, bt_rec_t *out) {
     uint16_t raw_klen = aex_be16(leaf_key);
+    if (raw_klen > 516U) return -EINVAL;
     uint16_t idx_klen = ((hp->cat_bt_attrs & HFS_BT_VAR_INDEX_KEYS) != 0)
         ? (uint16_t)((raw_klen + 1U) & ~1U)
         : (hp->cat_max_key_len ? hp->cat_max_key_len : 516U);
     if (idx_klen < raw_klen) idx_klen = (uint16_t)((raw_klen + 1U) & ~1U);
+    if (idx_klen > 516U) idx_klen = 516U;
 
     uint16_t total = (uint16_t)(2U + idx_klen + 4U);
     uint8_t *b = (uint8_t *)calloc(1, total);
@@ -1104,9 +1110,10 @@ static int cat_alloc_bt_node(hfs_priv_t *hp, uint8_t *hdr0, uint32_t *out_nid) {
 }
 
 static uint32_t index_rec_child(const bt_rec_t *r) {
+    if (r->len < 2U) return 0;
     uint16_t klen = aex_be16(r->bytes);
     size_t pos = 2U + (((size_t)klen + 1U) & ~(size_t)1U);
-    if (2U + klen + 4U <= r->len) pos = 2U + klen;
+    if (2U + (size_t)klen + 4U <= r->len) pos = 2U + (size_t)klen;
     if (pos + 4U > r->len) return 0;
     return aex_be32(r->bytes + pos);
 }
@@ -1157,7 +1164,7 @@ static int cat_insert_into_index(
 
     bt_rec_t recs[512];
     uint16_t cnt = 0;
-    if (unpack_bt_node(ibuf, nsz, recs, &cnt) != 0) { free(ibuf); return -EIO; }
+    if (unpack_bt_node(ibuf, nsz, recs, 512U, &cnt) != 0) { free(ibuf); return -EIO; }
 
     int slot = -1;
     for (uint16_t i = 0; i < cnt; i++) {
@@ -1181,8 +1188,10 @@ static int cat_insert_into_index(
         return -ENOMEM;
     }
     free(recs[slot].bytes);
+    if ((uint16_t)(slot + 1) < cnt) {
+        memmove(&recs[slot + 2], &recs[slot + 1], (size_t)(cnt - (uint16_t)(slot + 1)) * sizeof(bt_rec_t));
+    }
     recs[slot] = new_left;
-    for (int i = (int)cnt; i > slot + 1; i--) recs[i] = recs[i - 1];
     recs[slot + 1] = new_right;
     cnt++;
 
@@ -1201,17 +1210,39 @@ static int cat_insert_into_index(
     uint16_t mid = cnt / 2U;
     uint8_t *ribuf = (uint8_t *)calloc(1, nsz);
     if (!ribuf) { free_bt_recs(recs, cnt); free(ibuf); return -ENOMEM; }
+    uint32_t old_flink = aex_be32(ibuf + 0U);
     ribuf[8] = 0;
     ribuf[9] = ibuf[9];
-    aex_put_be32(ribuf + 0U, aex_be32(ibuf + 0U));
+    aex_put_be32(ribuf + 0U, old_flink);
     aex_put_be32(ribuf + 4U, idx_nid);
     aex_put_be32(ibuf + 0U, right_idx_nid);
 
     uint8_t lkey0[520], rkey0[520];
     memset(lkey0, 0, sizeof(lkey0));
     memset(rkey0, 0, sizeof(rkey0));
-    uint16_t lkn = (uint16_t)(6U + aex_be16(recs[0].bytes + 6U) * 2U);
-    uint16_t rkn = (uint16_t)(6U + aex_be16(recs[mid].bytes + 6U) * 2U);
+    if (recs[0].len < 8U || recs[mid].len < 8U) {
+        free_bt_recs(recs, cnt);
+        free(ibuf);
+        free(ribuf);
+        return -EIO;
+    }
+    uint16_t lchars = aex_be16(recs[0].bytes + 6U);
+    uint16_t rchars = aex_be16(recs[mid].bytes + 6U);
+    if (lchars > 255U || rchars > 255U) {
+        free_bt_recs(recs, cnt);
+        free(ibuf);
+        free(ribuf);
+        return -EIO;
+    }
+    uint16_t lkn = (uint16_t)(6U + lchars * 2U);
+    uint16_t rkn = (uint16_t)(6U + rchars * 2U);
+    if (2U + (size_t)lkn > sizeof(lkey0) || 2U + (size_t)lkn > recs[0].len ||
+        2U + (size_t)rkn > sizeof(rkey0) || 2U + (size_t)rkn > recs[mid].len) {
+        free_bt_recs(recs, cnt);
+        free(ibuf);
+        free(ribuf);
+        return -EIO;
+    }
     memcpy(lkey0, recs[0].bytes, 2U + lkn); aex_put_be16(lkey0, lkn);
     memcpy(rkey0, recs[mid].bytes, 2U + rkn); aex_put_be16(rkey0, rkn);
 
@@ -1219,6 +1250,14 @@ static int cat_insert_into_index(
     if (rc == 0) rc = pack_bt_node(ribuf, nsz, recs + mid, (uint16_t)(cnt - mid));
     if (rc == 0) rc = cat_write_node(hp, idx_nid, ibuf);
     if (rc == 0) rc = cat_write_node(hp, right_idx_nid, ribuf);
+    if (rc == 0 && old_flink != 0) {
+        uint8_t *nb = (uint8_t *)malloc(nsz);
+        if (nb && cat_read_node(hp, old_flink, nb) == 0) {
+            aex_put_be32(nb + 4U, right_idx_nid);
+            (void)cat_write_node(hp, old_flink, nb);
+        }
+        free(nb);
+    }
     uint8_t cur_h = ibuf[9];
     free_bt_recs(recs, cnt);
     free(ibuf);
@@ -1249,7 +1288,7 @@ static void cat_refresh_index_key0(
         if (cat_read_node(hp, inid, ibuf) != 0) { free(ibuf); return; }
         bt_rec_t recs[512];
         uint16_t cnt = 0;
-        if (unpack_bt_node(ibuf, nsz, recs, &cnt) != 0) { free(ibuf); return; }
+        if (unpack_bt_node(ibuf, nsz, recs, 512U, &cnt) != 0) { free(ibuf); return; }
         int changed0 = 0;
         for (uint16_t i = 0; i < cnt; i++) {
             if (index_rec_child(&recs[i]) == target_child) {
@@ -1358,7 +1397,7 @@ static int cat_btree_upsert(
 
     bt_rec_t recs[512];
     uint16_t cnt = 0;
-    rc = unpack_bt_node(lbuf, nsz, recs, &cnt);
+    rc = unpack_bt_node(lbuf, nsz, recs, 512U, &cnt);
     if (rc != 0) { free(hdr0); free(lbuf); return rc; }
 
     size_t comb_len = key_bytes + val_bytes;
@@ -1370,6 +1409,10 @@ static int cat_btree_upsert(
     int ins_pos = (int)cnt;
     int replaced = 0;
     for (uint16_t i = 0; i < cnt; i++) {
+        if (recs[i].len < 8U || 8U + (size_t)aex_be16(recs[i].bytes + 6U) * 2U > recs[i].len) {
+            free(comb); free_bt_recs(recs, cnt); free(hdr0); free(lbuf);
+            return -EIO;
+        }
         int c = cmp_cat_keys(hp, key, recs[i].bytes);
         if (c == 0) {
             free(recs[i].bytes);
@@ -1408,7 +1451,13 @@ static int cat_btree_upsert(
     lbuf[9] = 1U; /* leaf height = 1 */
     if (pack_bt_node(lbuf, nsz, recs, cnt) == 0) {
         uint8_t k0[520];
+        if (recs[0].len < 2U) {
+            free_bt_recs(recs, cnt); free(hdr0); free(lbuf); return -EIO;
+        }
         uint16_t k0len = aex_be16(recs[0].bytes);
+        if (2U + (size_t)k0len > sizeof(k0) || 2U + (size_t)k0len > recs[0].len) {
+            free_bt_recs(recs, cnt); free(hdr0); free(lbuf); return -EIO;
+        }
         memcpy(k0, recs[0].bytes, 2U + k0len);
         rc = cat_write_node(hp, leaf_nid, lbuf);
         if (rc == 0 && ins_pos == 0 && depth >= 2) {
@@ -1438,8 +1487,17 @@ static int cat_btree_upsert(
     aex_put_be32(lbuf + 0U, right_nid);
 
     uint8_t lk0[520], rk0[520];
-    memcpy(lk0, recs[0].bytes, 2U + aex_be16(recs[0].bytes));
-    memcpy(rk0, recs[mid].bytes, 2U + aex_be16(recs[mid].bytes));
+    if (recs[0].len < 2U || recs[mid].len < 2U) {
+        free_bt_recs(recs, cnt); free(rlbuf); free(hdr0); free(lbuf); return -EIO;
+    }
+    uint16_t lk0len = aex_be16(recs[0].bytes);
+    uint16_t rk0len = aex_be16(recs[mid].bytes);
+    if (2U + (size_t)lk0len > sizeof(lk0) || 2U + (size_t)lk0len > recs[0].len ||
+        2U + (size_t)rk0len > sizeof(rk0) || 2U + (size_t)rk0len > recs[mid].len) {
+        free_bt_recs(recs, cnt); free(rlbuf); free(hdr0); free(lbuf); return -EIO;
+    }
+    memcpy(lk0, recs[0].bytes, 2U + lk0len);
+    memcpy(rk0, recs[mid].bytes, 2U + rk0len);
 
     rc = pack_bt_node(lbuf, nsz, recs, mid);
     if (rc == 0) rc = pack_bt_node(rlbuf, nsz, recs + mid, (uint16_t)(cnt - mid));
@@ -1488,11 +1546,15 @@ static int cat_btree_delete(hfs_priv_t *hp, const uint8_t *key) {
 
     bt_rec_t recs[512];
     uint16_t cnt = 0;
-    rc = unpack_bt_node(lbuf, nsz, recs, &cnt);
+    rc = unpack_bt_node(lbuf, nsz, recs, 512U, &cnt);
     if (rc != 0) { free(hdr0); free(lbuf); return rc; }
 
     int del_pos = -1;
     for (uint16_t i = 0; i < cnt; i++) {
+        if (recs[i].len < 8U || 8U + (size_t)aex_be16(recs[i].bytes + 6U) * 2U > recs[i].len) {
+            free_bt_recs(recs, cnt); free(hdr0); free(lbuf);
+            return -EIO;
+        }
         if (cmp_cat_keys(hp, key, recs[i].bytes) == 0) {
             del_pos = (int)i;
             break;
@@ -1544,7 +1606,7 @@ static int cat_btree_delete(hfs_priv_t *hp, const uint8_t *key) {
         if (ibuf && cat_read_node(hp, inid, ibuf) == 0) {
             bt_rec_t irecs[512];
             uint16_t icnt = 0;
-            if (unpack_bt_node(ibuf, nsz, irecs, &icnt) == 0) {
+            if (unpack_bt_node(ibuf, nsz, irecs, 512U, &icnt) == 0) {
                 for (uint16_t i = 0; i < icnt; i++) {
                     if (index_rec_child(&irecs[i]) == leaf_nid) {
                         free(irecs[i].bytes);
@@ -1573,7 +1635,16 @@ static int cat_btree_delete(hfs_priv_t *hp, const uint8_t *key) {
     } else {
         uint8_t k0[520];
         int has_k0 = (cnt > 0);
-        if (has_k0) memcpy(k0, recs[0].bytes, 2U + aex_be16(recs[0].bytes));
+        if (has_k0) {
+            if (recs[0].len < 2U) {
+                free_bt_recs(recs, cnt); free(hdr0); free(lbuf); return -EIO;
+            }
+            uint16_t k0len = aex_be16(recs[0].bytes);
+            if (2U + (size_t)k0len > sizeof(k0) || 2U + (size_t)k0len > recs[0].len) {
+                free_bt_recs(recs, cnt); free(hdr0); free(lbuf); return -EIO;
+            }
+            memcpy(k0, recs[0].bytes, 2U + k0len);
+        }
         rc = pack_bt_node(lbuf, nsz, recs, cnt);
         if (rc == 0) rc = cat_write_node(hp, leaf_nid, lbuf);
         if (rc == 0 && del_pos == 0 && has_k0 && depth >= 2) {
@@ -2177,39 +2248,44 @@ static const aex_fs_ops_t g_hfs_ops = {
 
 /* ---------------- Journal Safety Validation & Open Entrypoints ---------------- */
 
-static int validate_hfsplus_journal_clean(const hfs_priv_t *hp, const uint8_t vh[512]) {
+static int validate_hfsplus_journal_clean(const uint8_t vh[512]) {
     uint32_t attrs = aex_be32(vh + 4U);
     if (attrs & (HFS_VOL_HWLOCK_BIT | HFS_VOL_SWLOCK_BIT | HFS_VOL_INCONSISTENT_BIT)) {
         return -EROFS;
     }
-    if (attrs != 0U && (attrs & HFS_VOL_UNMOUNTED_BIT) == 0U) {
+    /* Refuse journaled HFS+ in RW mode: direct in-place writes bypass journal transactions. */
+    if ((attrs & HFS_VOL_JOURNALED_BIT) != 0U) {
         return -EROFS;
     }
-    if ((attrs & HFS_VOL_JOURNALED_BIT) != 0U) {
-        if ((attrs & HFS_VOL_UNMOUNTED_BIT) == 0U) return -EROFS;
-        uint32_t jib_blk = aex_be32(vh + 12U);
-        if (jib_blk == 0U || (uint64_t)jib_blk >= hp->total_blocks) return -EROFS;
-        uint8_t jib[512];
-        if (aex_slice_read(&hp->vol_slice, (uint64_t)jib_blk * hp->block_size, sizeof(jib), jib) != 0) {
-            return -EROFS;
-        }
-        uint32_t jflags = aex_be32(jib + 0U);
-        if ((jflags & 0x00000002U) != 0U) return -EROFS; /* external journal device */
-        if ((jflags & 0x00000001U) != 0U && (jflags & 0x00000004U) == 0U) {
-            uint64_t joff = aex_be64(jib + 36U);
-            uint8_t jhdr[64];
-            if (aex_slice_read(&hp->vol_slice, joff, sizeof(jhdr), jhdr) != 0) return -EROFS;
-            int j_le = -1;
-            if (aex_le32(jhdr + 0U) == 0x4a4e4c78U && aex_le32(jhdr + 4U) == 0x12345678U) j_le = 1;
-            else if (aex_be32(jhdr + 0U) == 0x4a4e4c78U && aex_be32(jhdr + 4U) == 0x12345678U) j_le = 0;
-            else return -EROFS;
-
-            uint64_t jstart = j_le ? aex_le64(jhdr + 8U) : aex_be64(jhdr + 8U);
-            uint64_t jend = j_le ? aex_le64(jhdr + 16U) : aex_be64(jhdr + 16U);
-            if (jstart != jend) return -EROFS; /* dirty unreplayed journal! */
-        }
+    /* Require the cleanly unmounted bit (refuses dirty mounts and zero-attribute headers). */
+    if ((attrs & HFS_VOL_UNMOUNTED_BIT) == 0U) {
+        return -EROFS;
     }
     return 0;
+}
+
+int aex_hfs_slice_can_rw(const aex_slice_t *sl) {
+    uint8_t vh[512];
+    if (!sl || aex_slice_read(sl, 1024ULL, sizeof(vh), vh) != 0) return 0;
+    uint16_t sig = aex_be16(vh);
+    /* Refuse Classic HFS ('BD') and HFS-wrapped HFS+ in RW mode. */
+    if (sig != 0x482BU && sig != 0x4858U) return 0;
+    uint32_t bsz = aex_be32(vh + 40U);
+    uint32_t total_blks = aex_be32(vh + 44U);
+    if (bsz < 512U || (bsz & (bsz - 1U)) != 0U || total_blks < 4U || (uint64_t)total_blks > (1ULL << 29)) {
+        return 0;
+    }
+    if (validate_hfsplus_journal_clean(vh) != 0) return 0;
+    hfs_fork_t alloc_fork;
+    parse_hfsplus_fork(vh + 112U, &alloc_fork);
+    if (alloc_fork.logical_size == 0 || alloc_fork.total_blocks == 0) return 0;
+    return 1;
+}
+
+int aex_hfs_has_priv_dir_data(const aex_t *h) {
+    if (!h || h->kind != AEX_FS_HFSPLUS || !h->priv) return 0;
+    const hfs_priv_t *hp = (const hfs_priv_t *)h->priv;
+    return hp->priv_dir_data_cnid != 0U ? 1 : 0;
 }
 
 int aex_hfs_probe_slice(const aex_slice_t *sl, aex_fs_kind_t *out_kind, char *out_label, size_t label_cap) {
@@ -2253,12 +2329,24 @@ int aex_hfs_open(aex_t *h, int want_writable) {
 
     uint16_t sig = aex_be16(vh);
     if (sig == 0x4244U && aex_be16(vh + 124U) == 0x482BU) {
+        if (want_writable) {
+            free(hp);
+            return -EROFS;
+        }
         uint16_t al_bl_st = aex_be16(vh + 28U);
         uint32_t al_blk_sz = aex_be32(vh + 20U);
         uint16_t emb_start = aex_be16(vh + 126U);
         uint16_t emb_cnt = aex_be16(vh + 128U);
-        uint64_t emb_off = (uint64_t)al_bl_st * 512ULL + (uint64_t)emb_start * al_blk_sz;
-        uint64_t emb_sz = (uint64_t)emb_cnt * al_blk_sz;
+        if (al_blk_sz < 512U || (al_blk_sz % 512U) != 0U) {
+            free(hp);
+            return -EINVAL;
+        }
+        uint64_t emb_off = (uint64_t)al_bl_st * 512ULL + (uint64_t)emb_start * (uint64_t)al_blk_sz;
+        uint64_t emb_sz = (uint64_t)emb_cnt * (uint64_t)al_blk_sz;
+        if (emb_sz < 2048ULL || emb_off > h->slice.size || emb_sz > h->slice.size - emb_off) {
+            free(hp);
+            return -EINVAL;
+        }
         hp->vol_slice.offset += emb_off;
         hp->vol_slice.size = emb_sz;
         if (aex_slice_read(&hp->vol_slice, 1024ULL, sizeof(vh), vh) != 0) {
@@ -2348,7 +2436,7 @@ int aex_hfs_open(aex_t *h, int want_writable) {
             hfs_close_priv(hp);
             return -EROFS;
         }
-        rc = validate_hfsplus_journal_clean(hp, vh);
+        rc = validate_hfsplus_journal_clean(vh);
         if (rc != 0) {
             hfs_close_priv(hp);
             return rc;

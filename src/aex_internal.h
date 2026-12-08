@@ -80,6 +80,12 @@ static inline void aex_put_be64(void *p, uint64_t v) {
     aex_put_be32((uint8_t *)p + 4, (uint32_t)v);
 }
 
+static inline void aex_secure_zero(void *p, size_t n) {
+    if (!p || n == 0) return;
+    volatile uint8_t *vp = (volatile uint8_t *)p;
+    while (n--) *vp++ = 0U;
+}
+
 /* Crypto & Checksum Primitives (crypto_compress.c) */
 uint64_t aex_fletcher64(const void *data, size_t len);
 uint32_t aex_crc32c(uint32_t crc, const void *buf, size_t len);
@@ -179,6 +185,8 @@ struct aex_handle {
 
 /* HFS / HFS+ / HFSX + Backups.backupdb Driver (fs_hfs.c) */
 int aex_hfs_probe_slice(const aex_slice_t *sl, aex_fs_kind_t *out_kind, char *out_label, size_t label_cap);
+int aex_hfs_slice_can_rw(const aex_slice_t *sl);
+int aex_hfs_has_priv_dir_data(const aex_t *h);
 int aex_hfs_open(aex_t *h, int want_writable);
 
 /* APFS + FileVault 2 + Snapshots Driver (fs_apfs.c) */

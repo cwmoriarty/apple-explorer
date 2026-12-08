@@ -239,7 +239,10 @@ static int unwrap_apfs_filevault_vek(
     aex_aes_init_dec(&nx_dec, ap->nx_uuid, 16U);
     aex_aes_init_enc(&nx_enc, ap->nx_uuid, 16U);
     (void)decrypt_xts_blocks(&nx_dec, &nx_enc, ap->nx_keybag_paddr, ap->block_size, ckb, (size_t)ap->nx_keybag_blocks);
+    aex_secure_zero(&nx_dec, sizeof(nx_dec));
+    aex_secure_zero(&nx_enc, sizeof(nx_enc));
     if (verify_apfs_obj(ckb, (uint32_t)kb_bytes) != 0) {
+        aex_secure_zero(ckb, kb_bytes);
         free(ckb);
         return -EINVAL;
     }
@@ -271,17 +274,24 @@ static int unwrap_apfs_filevault_vek(
         }
         pos += ((24U + (size_t)eklen + 15U) & ~(size_t)15U);
     }
+    aex_secure_zero(ckb, kb_bytes);
     free(ckb);
 
     if (wrapped_vek_len < 24U || recs_paddr == 0 || recs_blocks == 0 || recs_blocks > 64ULL) {
+        aex_secure_zero(wrapped_vek, sizeof(wrapped_vek));
         return -ENOENT;
     }
 
     size_t rbytes = (size_t)recs_blocks * ap->block_size;
     uint8_t *vkb = (uint8_t *)malloc(rbytes);
-    if (!vkb) return -ENOMEM;
+    if (!vkb) {
+        aex_secure_zero(wrapped_vek, sizeof(wrapped_vek));
+        return -ENOMEM;
+    }
     if (aex_slice_read(&ap->slice, recs_paddr * ap->block_size, rbytes, vkb) != 0) {
+        aex_secure_zero(vkb, rbytes);
         free(vkb);
+        aex_secure_zero(wrapped_vek, sizeof(wrapped_vek));
         return -EIO;
     }
 
@@ -289,8 +299,12 @@ static int unwrap_apfs_filevault_vek(
     aex_aes_init_dec(&v_dec, vol_uuid, 16U);
     aex_aes_init_enc(&v_enc, vol_uuid, 16U);
     (void)decrypt_xts_blocks(&v_dec, &v_enc, recs_paddr, ap->block_size, vkb, (size_t)recs_blocks);
+    aex_secure_zero(&v_dec, sizeof(v_dec));
+    aex_secure_zero(&v_enc, sizeof(v_enc));
     if (verify_apfs_obj(vkb, (uint32_t)rbytes) != 0) {
+        aex_secure_zero(vkb, rbytes);
         free(vkb);
+        aex_secure_zero(wrapped_vek, sizeof(wrapped_vek));
         return -EINVAL;
     }
 
@@ -328,10 +342,18 @@ static int unwrap_apfs_filevault_vek(
             }
             if (wkek && salt && iters > 0 && iters <= 10000000ULL) {
                 uint8_t pw_dk[32], kek[32];
+                int ok = 0;
                 aex_pbkdf2_sha256(password, strlen(password), salt, 16U, (uint32_t)iters, pw_dk, 32U);
                 if (aex_aes_key_unwrap(pw_dk, 32U, wkek, 40U, kek) == 0 &&
                     aex_aes_key_unwrap(kek, 32U, wrapped_vek, 40U, out_vek) == 0) {
+                    ok = 1;
+                }
+                aex_secure_zero(pw_dk, sizeof(pw_dk));
+                aex_secure_zero(kek, sizeof(kek));
+                if (ok) {
+                    aex_secure_zero(vkb, rbytes);
                     free(vkb);
+                    aex_secure_zero(wrapped_vek, sizeof(wrapped_vek));
                     return 0;
                 }
             }
@@ -339,7 +361,9 @@ static int unwrap_apfs_filevault_vek(
         vpos += ((24U + (size_t)eklen + 15U) & ~(size_t)15U);
     }
 
+    aex_secure_zero(vkb, rbytes);
     free(vkb);
+    aex_secure_zero(wrapped_vek, sizeof(wrapped_vek));
     return -EACCES;
 }
 
@@ -695,7 +719,8 @@ static int read_dstream_bytes(
 ) {
     *out_read = 0;
     if (length == 0 || offset >= logical_size) return 0;
-    if (offset + length > logical_size) length = (size_t)(logical_size - offset);
+    uint64_t rem = logical_size - offset;
+    if ((uint64_t)length > rem) length = (size_t)rem;
     memset(buffer, 0, length);
 
     apfs_ext_read_t er = { ap, offset, length, (uint8_t *)buffer, 0, 0 };
@@ -824,8 +849,8 @@ static int drec_lookup_cb(
 static void apfs_close_priv(void *priv) {
     apfs_priv_t *ap = (apfs_priv_t *)priv;
     if (!ap) return;
-    memset(&ap->vek_dec_k1, 0, sizeof(ap->vek_dec_k1));
-    memset(&ap->vek_enc_k2, 0, sizeof(ap->vek_enc_k2));
+    aex_secure_zero(&ap->vek_dec_k1, sizeof(ap->vek_dec_k1));
+    aex_secure_zero(&ap->vek_enc_k2, sizeof(ap->vek_enc_k2));
     free(ap);
 }
 
@@ -1247,7 +1272,7 @@ int aex_apfs_open(aex_t *h, int volume_index, const char *snapshot_name, const c
         }
         aex_aes_init_dec(&ap->vek_dec_k1, vek, 16U);
         aex_aes_init_enc(&ap->vek_enc_k2, vek + 16U, 16U);
-        memset(vek, 0, sizeof(vek));
+        aex_secure_zero(vek, sizeof(vek));
     }
 
     uint64_t vol_omap_paddr = aex_le64(chosen_vbuf + 128U);

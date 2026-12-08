@@ -844,8 +844,16 @@ int main(void) {
         put_le64(img + 5U * 4096U + 16U, 8192ULL); /* jend = 8192 (dirty!) */
         assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == -EROFS);
 
-        /* Clean journaled HFS+ (jstart == jend) MUST succeed! */
+        /* Clean journaled HFS+ (kHFSVolumeJournaledBit set, even with jstart == jend) MUST fail closed with -EROFS */
         put_le64(img + 5U * 4096U + 16U, 4096ULL); /* jend == jstart */
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == -EROFS);
+
+        /* Zero-attribute HFS+ (missing kHFSVolumeUnmountedBit) MUST fail closed with -EROFS */
+        put_be32(img + 1024U + 4U, 0x00000000U);
+        assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == -EROFS);
+
+        /* Clean unjournaled HFS+ (kHFSVolumeUnmountedBit set, journal bit clear) MUST succeed */
+        put_be32(img + 1024U + 4U, 0x00000100U);
         assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == 0);
         assert(aex_is_writable(fs) == 1);
         aex_close(fs);
@@ -982,22 +990,23 @@ int main(void) {
             printf("  [PASS] Real macOS hdiutil-formatted GPT + APFS image verification\n");
         }
 
-        const char *jhfs_dmg = "/tmp/aex_real_jhfs_rw_test.dmg";
-        unlink(jhfs_dmg);
+        const char *hfs_dmg = "/tmp/aex_real_hfs_rw_test.dmg";
+        unlink(hfs_dmg);
         snprintf(cmd, sizeof(cmd),
-                 "hdiutil create -size 16m -layout NONE -fs JHFS+ -volname RealJHFSPlus -type UDIF -ov %s >/dev/null 2>&1",
-                 jhfs_dmg);
+                 "hdiutil create -size 16m -layout NONE -fs HFS+ -volname RealHFSPlus -type UDIF -ov %s >/dev/null 2>&1",
+                 hfs_dmg);
         if (system(cmd) == 0) {
             aex_probe_info_t pinfo;
-            assert(aex_probe_path(jhfs_dmg, NULL, &pinfo) == 0);
+            assert(aex_probe_path(hfs_dmg, NULL, &pinfo) == 0);
             assert(pinfo.primary_fs == AEX_FS_HFSPLUS);
+            assert(pinfo.can_mount_rw == 1);
 
             aex_open_options_t rw_opts;
             memset(&rw_opts, 0, sizeof(rw_opts));
             rw_opts.writable = 1;
 
             aex_t *fs = NULL;
-            assert(aex_open_path(jhfs_dmg, &rw_opts, &fs) == 0);
+            assert(aex_open_path(hfs_dmg, &rw_opts, &fs) == 0);
             assert(aex_is_writable(fs) == 1);
 
             uint64_t rino = aex_root_ino(fs);
@@ -1013,7 +1022,7 @@ int main(void) {
             for (int i = 0; i < 25; i++) {
                 char p[32], b[64];
                 snprintf(p, sizeof(p), "doc_%02d.txt", i);
-                int bl = snprintf(b, sizeof(b), "Entry %02d in real JHFS+", i);
+                int bl = snprintf(b, sizeof(b), "Entry %02d in real HFS+", i);
                 uint64_t xino = 0;
                 assert(aex_create(fs, dir_ino, p, 0644, &xino) == 0);
                 assert(aex_write(fs, xino, 0ULL, (size_t)bl, b, &written) == 0);
@@ -1027,11 +1036,11 @@ int main(void) {
                      "DEV=$(hdiutil attach -nomount %s | awk '{print $1}' | head -n1) && "
                      "/sbin/fsck_hfs -fn \"$DEV\" >/dev/null 2>&1 ; RC=$? ; "
                      "hdiutil detach \"$DEV\" >/dev/null 2>&1 ; exit $RC",
-                     jhfs_dmg);
+                     hfs_dmg);
             int fsck_rc = system(cmd);
             assert(fsck_rc == 0);
 
-            assert(aex_open_path(jhfs_dmg, NULL, &fs) == 0);
+            assert(aex_open_path(hfs_dmg, NULL, &fs) == 0);
             uint64_t check_ino = 0;
             char rbuf[128] = "";
             size_t got = 0;
@@ -1041,8 +1050,35 @@ int main(void) {
             assert(aex_lookup_path(fs, "/Projects/doc_12.txt", &check_ino) == -ENOENT);
             assert(aex_lookup_path(fs, "/Projects/doc_13_renamed.txt", &check_ino) == 0);
             aex_close(fs);
+            unlink(hfs_dmg);
+            printf("  [PASS] Real macOS Unjournaled HFS+ RW verified clean by /sbin/fsck_hfs -fn\n");
+        }
+
+        const char *jhfs_dmg = "/tmp/aex_real_jhfs_ro_test.dmg";
+        unlink(jhfs_dmg);
+        snprintf(cmd, sizeof(cmd),
+                 "hdiutil create -size 16m -layout NONE -fs JHFS+ -volname RealJHFSPlus -type UDIF -ov %s >/dev/null 2>&1",
+                 jhfs_dmg);
+        if (system(cmd) == 0) {
+            aex_probe_info_t pinfo;
+            assert(aex_probe_path(jhfs_dmg, NULL, &pinfo) == 0);
+            assert(pinfo.primary_fs == AEX_FS_HFSPLUS);
+            assert(pinfo.can_mount_rw == 0);
+
+            aex_open_options_t rw_opts;
+            memset(&rw_opts, 0, sizeof(rw_opts));
+            rw_opts.writable = 1;
+
+            aex_t *fs = NULL;
+            assert(aex_open_path(jhfs_dmg, &rw_opts, &fs) == -EROFS);
+            assert(fs == NULL);
+
+            /* Read-only open on JHFS+ still succeeds */
+            assert(aex_open_path(jhfs_dmg, NULL, &fs) == 0);
+            assert(aex_is_writable(fs) == 0);
+            aex_close(fs);
             unlink(jhfs_dmg);
-            printf("  [PASS] Real macOS Journaled HFS+ RW verified clean by /sbin/fsck_hfs -fn\n");
+            printf("  [PASS] Real macOS Journaled HFS+ (JHFS+) refused in RW mode (-EROFS)\n");
         }
     }
 #endif

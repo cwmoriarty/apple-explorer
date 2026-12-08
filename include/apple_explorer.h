@@ -70,6 +70,7 @@ typedef struct {
     aex_fs_kind_t        primary_fs;
     int                  has_backups_db;
     int                  has_apfs_snapshots;
+    int                  can_mount_rw;
     char                 primary_label[128];
 } aex_probe_info_t;
 
