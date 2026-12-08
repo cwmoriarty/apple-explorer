@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-0.3.1}"
+VERSION="${1:-0.4.0}"
 VERSION="${VERSION//\//-}"
 VERSION_CLEAN="${VERSION#v}"
 VERSION_CLEAN="${VERSION_CLEAN//_/-}"

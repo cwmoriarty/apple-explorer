@@ -5,14 +5,14 @@ Open, browse, mount, and copy files from Mac drives and backups on **Windows 10/
 ## Quick Start
 
 ### Windows 10 & 11 (Zero-Install Portable GUI)
-1. Download `apple-explorer-v0.3.1-windows-x64-portable.zip` (Intel/AMD) or `apple-explorer-v0.3.1-windows-arm64-portable.zip` (ARM64) from [Releases](https://github.com/cwmoriarty/apple-explorer/releases/latest).
+1. Download `apple-explorer-v0.4.0-windows-x64-portable.zip` (Intel/AMD) or `apple-explorer-v0.4.0-windows-arm64-portable.zip` (ARM64) from [Releases](https://github.com/cwmoriarty/apple-explorer/releases/latest).
 2. Unzip anywhere and double-click **`AppleExplorer.exe`**.
 3. Open a `.dmg`, `.sparsebundle`, or plugged-in Mac drive, browse folders, extract files, or click **Mount Drive...**.
 
 ### Linux (`.deb` or Homebrew)
 Install the Debian/Ubuntu package from [Releases](https://github.com/cwmoriarty/apple-explorer/releases/latest) or via Homebrew:
 ```bash
-sudo apt install ./apple-explorer_0.3.1_amd64.deb
+sudo apt install ./apple-explorer_0.4.0_amd64.deb
 # or: brew install cwmoriarty/tap/apple-explorer
 ```
 
