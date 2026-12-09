@@ -8,6 +8,7 @@
 
 #define HFS_MAC_EPOCH_DELTA 2082844800LL
 #define HFS_VDIR_TAG        0x4000000000000000ULL
+#define HFS_IDX_NONE        UINT32_MAX
 
 /* HFS+ Volume Header attribute bits */
 #define HFS_VOL_HWLOCK_BIT       (1U << 7)
@@ -56,6 +57,9 @@ typedef struct {
     int        has_raw_rec;
     char       name[256];
     int        is_hidden_meta;
+    uint32_t   next_cnid_idx;
+    uint32_t   next_parent_idx;
+    uint32_t   next_name_idx;
 } hfs_cat_item_t;
 
 typedef struct {
@@ -86,21 +90,31 @@ typedef struct {
     size_t          alloc_bitmap_len;
 
     uint16_t        ext_node_size;
+    uint32_t        ext_root_node;
     uint32_t        ext_first_leaf;
+    uint32_t        ext_total_nodes;
     uint16_t        cat_node_size;
+    uint32_t        cat_root_node;
     uint32_t        cat_first_leaf;
+    uint32_t        cat_total_nodes;
     uint32_t        cat_bt_attrs;
     uint16_t        cat_max_key_len;
     uint16_t        att_node_size;
+    uint32_t        att_root_node;
     uint32_t        att_first_leaf;
+    uint32_t        att_total_nodes;
 
     uint32_t        priv_dir_data_cnid;  /* \0\0\0\0HFS+ Private Directory Data\r */
     uint32_t        priv_file_data_cnid; /* \0\0\0\0HFS+ Private Data */
 
-    /* Parsed catalog table for fast O(N) / O(1) lookup and Backups.backupdb link resolution */
+    /* Parsed catalog table + O(1) hash indices by CNID, parent_cnid, and (parent_cnid, name) */
     hfs_cat_item_t *items;
     size_t          item_count;
     size_t          item_cap;
+    uint32_t       *cnid_head;
+    uint32_t       *parent_head;
+    uint32_t       *name_head;
+    size_t          hash_cap;
 
     /* 1-entry decmpfs decompressed file cache */
     uint64_t        decmp_cache_ino;
@@ -124,7 +138,7 @@ static int64_t mac_to_unix_time(uint32_t mac_sec) {
 }
 
 static uint32_t unix_to_mac_time(int64_t unix_sec) {
-    if (unix_sec <= 0) unix_sec = (int64_t)time(NULL);
+    if (unix_sec == 0) return 0U;
     int64_t m = unix_sec + HFS_MAC_EPOCH_DELTA;
     if (m < 0) return 0U;
     if (m > (int64_t)UINT32_MAX) return UINT32_MAX;
@@ -162,12 +176,13 @@ static void parse_classic_ext_rec(const uint8_t *p, uint32_t logical_sz, uint32_
     }
 }
 
-/* Look up overflow extents in Extents Overflow B-tree (CNID 3) if fork exceeds 8 (or 3) extents */
+/* Look up overflow extents in Extents Overflow B-tree (CNID 3) for target_block (greatest rec_start <= target_block) */
 static int lookup_overflow_extents(
     const hfs_priv_t *hp,
     uint32_t file_cnid,
     uint8_t fork_type, /* 0x00 = data, 0xFF = rsrc */
-    uint32_t start_block_idx,
+    uint32_t target_block,
+    uint32_t *out_rec_start,
     hfs_extent_t out_ext[8]
 );
 
@@ -188,6 +203,7 @@ static int read_fork_bytes(
     }
     if (hp->block_size == 0) return -EINVAL;
 
+    int max_ext = hp->is_classic ? 3 : 8;
     uint8_t *dst = (uint8_t *)buffer;
     size_t done = 0;
     while (done < length) {
@@ -200,10 +216,10 @@ static int read_fork_bytes(
         uint32_t phys_blk = 0;
         uint32_t rem_blks = 0;
 
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < max_ext; i++) {
             uint32_t cnt = fk->extents[i].block_count;
             if (cnt == 0) break;
-            if (fblk >= accum && fblk < accum + cnt) {
+            if (fblk >= accum && fblk < (uint64_t)accum + cnt) {
                 uint32_t delta = (uint32_t)(fblk - accum);
                 phys_blk = fk->extents[i].start_block + delta;
                 rem_blks = cnt - delta;
@@ -213,20 +229,25 @@ static int read_fork_bytes(
             accum += cnt;
         }
 
-        if (!found && file_cnid > 4U && hp->ext_node_size >= 512U) {
+        /* CNID 3 is the Extents Overflow file itself; all other forks (including CNID 4 Catalog
+           and Classic HFS files) may have arbitrarily many overflow extent records. */
+        if (!found && file_cnid != 3U && hp->ext_node_size >= 512U && fblk <= UINT32_MAX) {
+            uint32_t ov_start = 0;
             hfs_extent_t ov[8];
-            if (lookup_overflow_extents(hp, file_cnid, fork_type, accum, ov) == 0) {
-                for (int i = 0; i < 8; i++) {
+            if (lookup_overflow_extents(hp, file_cnid, fork_type, (uint32_t)fblk, &ov_start, ov) == 0 &&
+                ov_start >= accum) {
+                uint32_t ov_acc = ov_start;
+                for (int i = 0; i < max_ext; i++) {
                     uint32_t cnt = ov[i].block_count;
                     if (cnt == 0) break;
-                    if (fblk >= accum && fblk < accum + cnt) {
-                        uint32_t delta = (uint32_t)(fblk - accum);
+                    if (fblk >= ov_acc && fblk < (uint64_t)ov_acc + cnt) {
+                        uint32_t delta = (uint32_t)(fblk - ov_acc);
                         phys_blk = ov[i].start_block + delta;
                         rem_blks = cnt - delta;
                         found = 1;
                         break;
                     }
-                    accum += cnt;
+                    ov_acc += cnt;
                 }
             }
         }
@@ -249,8 +270,10 @@ static int read_fork_bytes(
     return 0;
 }
 
-static int write_fork_bytes(
+static int write_fork_bytes_ex(
     const hfs_priv_t *hp,
+    uint32_t file_cnid,
+    uint8_t fork_type,
     const hfs_fork_t *fk,
     uint64_t offset,
     size_t length,
@@ -260,6 +283,7 @@ static int write_fork_bytes(
     uint64_t cap = (uint64_t)fk->total_blocks * hp->block_size;
     if (offset > cap || length > cap - offset) return -ENOSPC;
 
+    int max_ext = hp->is_classic ? 3 : 8;
     const uint8_t *src = (const uint8_t *)buffer;
     size_t done = 0;
     while (done < length) {
@@ -272,10 +296,10 @@ static int write_fork_bytes(
         uint32_t phys_blk = 0;
         uint32_t rem_blks = 0;
 
-        for (int i = 0; i < 8; i++) {
+        for (int i = 0; i < max_ext; i++) {
             uint32_t cnt = fk->extents[i].block_count;
             if (cnt == 0) break;
-            if (fblk >= accum && fblk < accum + cnt) {
+            if (fblk >= accum && fblk < (uint64_t)accum + cnt) {
                 uint32_t delta = (uint32_t)(fblk - accum);
                 phys_blk = fk->extents[i].start_block + delta;
                 rem_blks = cnt - delta;
@@ -283,6 +307,26 @@ static int write_fork_bytes(
                 break;
             }
             accum += cnt;
+        }
+        if (!found && file_cnid != 3U && hp->ext_node_size >= 512U && fblk <= UINT32_MAX) {
+            uint32_t ov_start = 0;
+            hfs_extent_t ov[8];
+            if (lookup_overflow_extents(hp, file_cnid, fork_type, (uint32_t)fblk, &ov_start, ov) == 0 &&
+                ov_start >= accum) {
+                uint32_t ov_acc = ov_start;
+                for (int i = 0; i < max_ext; i++) {
+                    uint32_t cnt = ov[i].block_count;
+                    if (cnt == 0) break;
+                    if (fblk >= ov_acc && fblk < (uint64_t)ov_acc + cnt) {
+                        uint32_t delta = (uint32_t)(fblk - ov_acc);
+                        phys_blk = ov[i].start_block + delta;
+                        rem_blks = cnt - delta;
+                        found = 1;
+                        break;
+                    }
+                    ov_acc += cnt;
+                }
+            }
         }
         if (!found) return -ENOSPC;
 
@@ -302,7 +346,9 @@ static int read_btree_header(
     uint32_t cnid,
     const hfs_fork_t *fk,
     uint16_t *out_nsz,
+    uint32_t *out_root_node,
     uint32_t *out_first_leaf,
+    uint32_t *out_total_nodes,
     uint32_t *out_bt_attrs,
     uint16_t *out_max_key
 ) {
@@ -314,58 +360,181 @@ static int read_btree_header(
     if (rc != 0 || got < 64U) return -EIO;
     if (hdr_buf[8] != 1) return -EINVAL; /* BTNodeDescriptor kind 1 = header node */
     uint16_t nsz = aex_be16(hdr_buf + 14U + 18U);
+    uint32_t root_n = aex_be32(hdr_buf + 14U + 2U);
     uint32_t fleaf = aex_be32(hdr_buf + 14U + 10U);
+    uint32_t tot_n = aex_be32(hdr_buf + 14U + 22U);
     if (nsz < 512U || (nsz & (nsz - 1U)) != 0 || nsz > 32768U) return -EINVAL;
     *out_nsz = nsz;
+    if (out_root_node) *out_root_node = root_n;
     *out_first_leaf = fleaf;
+    if (out_total_nodes) *out_total_nodes = tot_n;
     if (out_max_key) *out_max_key = aex_be16(hdr_buf + 14U + 20U);
     if (out_bt_attrs) *out_bt_attrs = aex_be32(hdr_buf + 14U + 38U);
     return 0;
+}
+
+static int cmp_ext_key_fields(
+    uint32_t cnid_a, uint8_t fork_a, uint32_t sblk_a,
+    uint32_t cnid_b, uint8_t fork_b, uint32_t sblk_b
+) {
+    if (cnid_a != cnid_b) return (cnid_a < cnid_b) ? -1 : 1;
+    if (fork_a != fork_b) return (fork_a < fork_b) ? -1 : 1;
+    if (sblk_a != sblk_b) return (sblk_a < sblk_b) ? -1 : 1;
+    return 0;
+}
+
+static int parse_ext_key_at(
+    const hfs_priv_t *hp,
+    const uint8_t *nbuf,
+    uint16_t roff,
+    uint32_t *out_cnid,
+    uint8_t *out_fork,
+    uint32_t *out_sblk,
+    size_t *out_val_off
+) {
+    if (hp->is_classic) {
+        if (roff < 14U || (size_t)roff + 8U > hp->ext_node_size) return -EINVAL;
+        uint8_t klen = nbuf[roff];
+        if (klen < 7U) return -EINVAL;
+        size_t voff = (size_t)roff + ((1U + (size_t)klen + 1U) & ~(size_t)1U);
+        if (voff > hp->ext_node_size) return -EINVAL;
+        *out_fork = nbuf[roff + 1U];
+        *out_cnid = aex_be32(nbuf + roff + 2U);
+        *out_sblk = (uint32_t)aex_be16(nbuf + roff + 6U);
+        *out_val_off = voff;
+        return 0;
+    } else {
+        if (roff < 14U || (size_t)roff + 12U > hp->ext_node_size) return -EINVAL;
+        uint16_t klen = aex_be16(nbuf + roff);
+        if (klen != 10U) return -EINVAL;
+        *out_fork = nbuf[roff + 2U];
+        *out_cnid = aex_be32(nbuf + roff + 4U);
+        *out_sblk = aex_be32(nbuf + roff + 8U);
+        *out_val_off = (size_t)roff + 12U;
+        return 0;
+    }
 }
 
 static int lookup_overflow_extents(
     const hfs_priv_t *hp,
     uint32_t file_cnid,
     uint8_t fork_type,
-    uint32_t start_block_idx,
+    uint32_t target_block,
+    uint32_t *out_rec_start,
     hfs_extent_t out_ext[8]
 ) {
     memset(out_ext, 0, sizeof(hfs_extent_t) * 8U);
-    if (hp->ext_node_size == 0 || hp->ext_first_leaf == 0) return -ENOENT;
+    if (out_rec_start) *out_rec_start = 0;
+    if (hp->ext_node_size < 512U || (hp->ext_root_node == 0 && hp->ext_first_leaf == 0)) return -ENOENT;
     uint8_t *nbuf = (uint8_t *)malloc(hp->ext_node_size);
     if (!nbuf) return -ENOMEM;
 
-    uint32_t node = hp->ext_first_leaf;
-    uint32_t guard = 0;
-    while (node != 0 && guard++ < 4096U) {
+    uint32_t node = hp->ext_root_node ? hp->ext_root_node : hp->ext_first_leaf;
+    uint32_t max_nodes = hp->ext_total_nodes
+        ? hp->ext_total_nodes
+        : (uint32_t)((hp->extents_file.logical_size / hp->ext_node_size) + 2U);
+    if (max_nodes < 2U) max_nodes = 2U;
+
+    /* Descend B-tree index nodes to the leaf containing (file_cnid, fork_type, target_block) */
+    for (int depth = 0; depth < 32 && node != 0; depth++) {
         size_t got = 0;
         if (read_fork_bytes(hp, 3U, 0, &hp->extents_file, (uint64_t)node * hp->ext_node_size, hp->ext_node_size, nbuf, &got) != 0 ||
-            got != hp->ext_node_size) break;
-        if ((int8_t)nbuf[8] != -1) break;
+            got != hp->ext_node_size) {
+            free(nbuf);
+            return -ENOENT;
+        }
+        int8_t kind = (int8_t)nbuf[8];
+        if (kind == -1) break; /* Reached leaf */
+        if (kind != 0) { free(nbuf); return -ENOENT; }
+
         uint16_t nrecs = aex_be16(nbuf + 10U);
+        uint32_t chosen_child = 0;
         for (uint16_t r = 0; r < nrecs && 14U + 2U * ((size_t)r + 1U) <= hp->ext_node_size; r++) {
             uint16_t roff = aex_be16(nbuf + hp->ext_node_size - 2U * (r + 1U));
-            if (roff < 14U || roff + 12U > hp->ext_node_size) continue;
-            if (!hp->is_classic) {
-                uint16_t klen = aex_be16(nbuf + roff);
-                if (klen != 10U || roff + 12U + 64U > hp->ext_node_size) continue;
-                uint8_t ft = nbuf[roff + 2U];
-                uint32_t cnid = aex_be32(nbuf + roff + 4U);
-                uint32_t sblk = aex_be32(nbuf + roff + 8U);
-                if (cnid == file_cnid && ft == fork_type && sblk == start_block_idx) {
-                    for (int i = 0; i < 8; i++) {
-                        out_ext[i].start_block = aex_be32(nbuf + roff + 12U + i * 8U);
-                        out_ext[i].block_count = aex_be32(nbuf + roff + 16U + i * 8U);
-                    }
-                    free(nbuf);
-                    return 0;
-                }
+            uint32_t rcnid = 0, rsblk = 0;
+            uint8_t rfork = 0;
+            size_t voff = 0;
+            if (parse_ext_key_at(hp, nbuf, roff, &rcnid, &rfork, &rsblk, &voff) != 0) continue;
+            if (voff + 4U > hp->ext_node_size) continue;
+            uint32_t child = aex_be32(nbuf + voff);
+            if (r == 0 || cmp_ext_key_fields(file_cnid, fork_type, target_block, rcnid, rfork, rsblk) >= 0) {
+                chosen_child = child;
+            } else {
+                break;
             }
         }
-        node = aex_be32(nbuf); /* fLink */
+        if (chosen_child == 0) { free(nbuf); return -ENOENT; }
+        node = chosen_child;
+    }
+
+    int found_best = 0;
+    uint32_t best_sblk = 0;
+    hfs_extent_t best_ext[8];
+    memset(best_ext, 0, sizeof(best_ext));
+
+    uint32_t visited = 0;
+    size_t ext_val_bytes = hp->is_classic ? 12U : 64U;
+    int max_ext = hp->is_classic ? 3 : 8;
+    while (node != 0 && visited++ < max_nodes) {
+        if (visited > 1U) {
+            size_t got = 0;
+            if (read_fork_bytes(hp, 3U, 0, &hp->extents_file, (uint64_t)node * hp->ext_node_size, hp->ext_node_size, nbuf, &got) != 0 ||
+                got != hp->ext_node_size) break;
+        }
+        if ((int8_t)nbuf[8] != -1) break;
+        uint16_t nrecs = aex_be16(nbuf + 10U);
+        int passed_target = 0;
+        for (uint16_t r = 0; r < nrecs && 14U + 2U * ((size_t)r + 1U) <= hp->ext_node_size; r++) {
+            uint16_t roff = aex_be16(nbuf + hp->ext_node_size - 2U * (r + 1U));
+            uint32_t rcnid = 0, rsblk = 0;
+            uint8_t rfork = 0;
+            size_t voff = 0;
+            if (parse_ext_key_at(hp, nbuf, roff, &rcnid, &rfork, &rsblk, &voff) != 0) continue;
+            if (voff + ext_val_bytes > hp->ext_node_size) continue;
+            int cmp = cmp_ext_key_fields(rcnid, rfork, rsblk, file_cnid, fork_type, target_block);
+            if (cmp > 0) {
+                passed_target = 1;
+                break;
+            }
+            if (rcnid == file_cnid && rfork == fork_type) {
+                best_sblk = rsblk;
+                memset(best_ext, 0, sizeof(best_ext));
+                for (int i = 0; i < max_ext; i++) {
+                    if (hp->is_classic) {
+                        best_ext[i].start_block = aex_be16(nbuf + voff + i * 4U);
+                        best_ext[i].block_count = aex_be16(nbuf + voff + i * 4U + 2U);
+                    } else {
+                        best_ext[i].start_block = aex_be32(nbuf + voff + i * 8U);
+                        best_ext[i].block_count = aex_be32(nbuf + voff + i * 8U + 4U);
+                    }
+                }
+                found_best = 1;
+            }
+        }
+        if (passed_target || hp->ext_root_node != 0) break;
+        node = aex_be32(nbuf); /* fLink (leaf-only fallback) */
     }
     free(nbuf);
-    return -ENOENT;
+    if (!found_best) return -ENOENT;
+    if (out_rec_start) *out_rec_start = best_sblk;
+    memcpy(out_ext, best_ext, sizeof(best_ext));
+    return 0;
+}
+
+static int cmp_attr_key_fields(
+    uint32_t cnid_a, uint32_t sblk_a, const uint8_t *u16_a, uint16_t na,
+    uint32_t cnid_b, uint32_t sblk_b, const uint8_t *u16_b, uint16_t nb
+) {
+    if (cnid_a != cnid_b) return (cnid_a < cnid_b) ? -1 : 1;
+    if (sblk_a != sblk_b) return (sblk_a < sblk_b) ? -1 : 1;
+    uint16_t mn = (na < nb) ? na : nb;
+    for (uint16_t i = 0; i < mn; i++) {
+        uint16_t ca = aex_be16(u16_a + (size_t)i * 2U);
+        uint16_t cb = aex_be16(u16_b + (size_t)i * 2U);
+        if (ca != cb) return (ca < cb) ? -1 : 1;
+    }
+    if (na != nb) return (na < nb) ? -1 : 1;
+    return 0;
 }
 
 /* Read an inline extended attribute from Attributes B-tree (CNID 8), e.g., com.apple.decmpfs */
@@ -376,16 +545,62 @@ static int lookup_hfsplus_xattr(
     uint8_t **out_data,
     size_t *out_len
 ) {
-    if (hp->is_classic || hp->att_node_size == 0 || hp->att_first_leaf == 0) return -ENOENT;
+    if (hp->is_classic || hp->att_node_size < 512U || (hp->att_root_node == 0 && hp->att_first_leaf == 0)) return -ENOENT;
+    uint8_t target_u16[512];
+    uint16_t target_nchars = (uint16_t)aex_utf8_to_utf16be(attr_name, target_u16, 255U);
+
     uint8_t *nbuf = (uint8_t *)malloc(hp->att_node_size);
     if (!nbuf) return -ENOMEM;
 
-    uint32_t node = hp->att_first_leaf;
-    uint32_t guard = 0;
-    while (node != 0 && guard++ < 8192U) {
+    uint32_t node = hp->att_root_node ? hp->att_root_node : hp->att_first_leaf;
+    uint32_t max_nodes = hp->att_total_nodes
+        ? hp->att_total_nodes
+        : (uint32_t)((hp->attrs_file.logical_size / hp->att_node_size) + 2U);
+    if (max_nodes < 2U) max_nodes = 2U;
+
+    /* Proper B-tree index traversal from att_root_node down to the target leaf */
+    for (int depth = 0; depth < 32 && node != 0; depth++) {
         size_t got = 0;
         if (read_fork_bytes(hp, 8U, 0, &hp->attrs_file, (uint64_t)node * hp->att_node_size, hp->att_node_size, nbuf, &got) != 0 ||
-            got != hp->att_node_size) break;
+            got != hp->att_node_size) {
+            free(nbuf);
+            return -ENOENT;
+        }
+        int8_t kind = (int8_t)nbuf[8];
+        if (kind == -1) break; /* Leaf node */
+        if (kind != 0) { free(nbuf); return -ENOENT; }
+
+        uint16_t nrecs = aex_be16(nbuf + 10U);
+        uint32_t chosen_child = 0;
+        for (uint16_t r = 0; r < nrecs && 14U + 2U * ((size_t)r + 1U) <= hp->att_node_size; r++) {
+            uint16_t roff = aex_be16(nbuf + hp->att_node_size - 2U * (r + 1U));
+            if (roff < 14U || (size_t)roff + 14U > hp->att_node_size) continue;
+            uint16_t klen = aex_be16(nbuf + roff);
+            size_t child_off = (size_t)roff + 2U + (((size_t)klen + 1U) & ~(size_t)1U);
+            if (klen < 12U || child_off + 4U > hp->att_node_size) continue;
+            uint32_t rcnid = aex_be32(nbuf + roff + 4U);
+            uint32_t rsblk = aex_be32(nbuf + roff + 8U);
+            uint16_t rnchars = aex_be16(nbuf + roff + 12U);
+            if (12U + (size_t)rnchars * 2U > klen) continue;
+            uint32_t child = aex_be32(nbuf + child_off);
+            if (r == 0 || cmp_attr_key_fields(file_cnid, 0U, target_u16, target_nchars,
+                                              rcnid, rsblk, nbuf + roff + 14U, rnchars) >= 0) {
+                chosen_child = child;
+            } else {
+                break;
+            }
+        }
+        if (chosen_child == 0) { free(nbuf); return -ENOENT; }
+        node = chosen_child;
+    }
+
+    uint32_t visited = 0;
+    while (node != 0 && visited++ < max_nodes) {
+        if (visited > 1U) {
+            size_t got = 0;
+            if (read_fork_bytes(hp, 8U, 0, &hp->attrs_file, (uint64_t)node * hp->att_node_size, hp->att_node_size, nbuf, &got) != 0 ||
+                got != hp->att_node_size) break;
+        }
         if ((int8_t)nbuf[8] != -1) break;
         uint16_t nrecs = aex_be16(nbuf + 10U);
         for (uint16_t r = 0; r < nrecs && 14U + 2U * ((size_t)r + 1U) <= hp->att_node_size; r++) {
@@ -422,6 +637,104 @@ static int lookup_hfsplus_xattr(
     return -ENOENT;
 }
 
+/* ---------------- O(1) Catalog Hash Index (CNID, Parent, Parent+Name) ---------------- */
+
+static inline uint32_t hfs_hash_u32(uint32_t x) {
+    x ^= x >> 16;
+    x *= 0x7FEB352DU;
+    x ^= x >> 15;
+    x *= 0x846CA68BU;
+    x ^= x >> 16;
+    return x;
+}
+
+static uint32_t hfs_hash_parent_name(const hfs_priv_t *hp, uint32_t parent_cnid, const char *name) {
+    uint32_t h = 2166136261U ^ hfs_hash_u32(parent_cnid);
+    if (name) {
+        for (const unsigned char *p = (const unsigned char *)name; *p; p++) {
+            unsigned char c = hp->case_sensitive ? *p : (unsigned char)tolower(*p);
+            h ^= (uint32_t)c;
+            h *= 16777619U;
+        }
+    }
+    return h;
+}
+
+static void hfs_index_link(hfs_priv_t *hp, uint32_t idx) {
+    if (!hp->cnid_head || hp->hash_cap == 0) return;
+    size_t mask = hp->hash_cap - 1U;
+    hfs_cat_item_t *it = &hp->items[idx];
+
+    size_t cb = (size_t)hfs_hash_u32(it->cnid) & mask;
+    it->next_cnid_idx = hp->cnid_head[cb];
+    hp->cnid_head[cb] = idx;
+
+    size_t pb = (size_t)hfs_hash_u32(it->parent_cnid) & mask;
+    it->next_parent_idx = hp->parent_head[pb];
+    hp->parent_head[pb] = idx;
+
+    size_t nb = (size_t)hfs_hash_parent_name(hp, it->parent_cnid, it->name) & mask;
+    it->next_name_idx = hp->name_head[nb];
+    hp->name_head[nb] = idx;
+}
+
+static void hfs_index_unlink(hfs_priv_t *hp, uint32_t idx) {
+    if (!hp->cnid_head || hp->hash_cap == 0) return;
+    size_t mask = hp->hash_cap - 1U;
+    const hfs_cat_item_t *it = &hp->items[idx];
+
+    size_t cb = (size_t)hfs_hash_u32(it->cnid) & mask;
+    uint32_t *pp = &hp->cnid_head[cb];
+    while (*pp != HFS_IDX_NONE) {
+        if (*pp == idx) { *pp = hp->items[idx].next_cnid_idx; break; }
+        pp = &hp->items[*pp].next_cnid_idx;
+    }
+
+    size_t pb = (size_t)hfs_hash_u32(it->parent_cnid) & mask;
+    pp = &hp->parent_head[pb];
+    while (*pp != HFS_IDX_NONE) {
+        if (*pp == idx) { *pp = hp->items[idx].next_parent_idx; break; }
+        pp = &hp->items[*pp].next_parent_idx;
+    }
+
+    size_t nb = (size_t)hfs_hash_parent_name(hp, it->parent_cnid, it->name) & mask;
+    pp = &hp->name_head[nb];
+    while (*pp != HFS_IDX_NONE) {
+        if (*pp == idx) { *pp = hp->items[idx].next_name_idx; break; }
+        pp = &hp->items[*pp].next_name_idx;
+    }
+    hp->items[idx].next_cnid_idx = HFS_IDX_NONE;
+    hp->items[idx].next_parent_idx = HFS_IDX_NONE;
+    hp->items[idx].next_name_idx = HFS_IDX_NONE;
+}
+
+static int hfs_rebuild_index(hfs_priv_t *hp) {
+    size_t want = 256U;
+    while (want < hp->item_count * 2U && want < (1U << 26)) want <<= 1;
+    uint32_t *ch = (uint32_t *)malloc(want * sizeof(uint32_t));
+    uint32_t *ph = (uint32_t *)malloc(want * sizeof(uint32_t));
+    uint32_t *nh = (uint32_t *)malloc(want * sizeof(uint32_t));
+    if (!ch || !ph || !nh) { free(ch); free(ph); free(nh); return -ENOMEM; }
+    for (size_t i = 0; i < want; i++) {
+        ch[i] = HFS_IDX_NONE;
+        ph[i] = HFS_IDX_NONE;
+        nh[i] = HFS_IDX_NONE;
+    }
+    free(hp->cnid_head);
+    free(hp->parent_head);
+    free(hp->name_head);
+    hp->cnid_head = ch;
+    hp->parent_head = ph;
+    hp->name_head = nh;
+    hp->hash_cap = want;
+
+    /* Link in reverse order so bucket chains preserve original catalog iteration order */
+    for (size_t i = hp->item_count; i > 0; i--) {
+        hfs_index_link(hp, (uint32_t)(i - 1U));
+    }
+    return 0;
+}
+
 static int append_cat_item(hfs_priv_t *hp, const hfs_cat_item_t *it) {
     if (hp->item_count == hp->item_cap) {
         size_t ncap = hp->item_cap ? (hp->item_cap * 2U) : 256U;
@@ -430,7 +743,18 @@ static int append_cat_item(hfs_priv_t *hp, const hfs_cat_item_t *it) {
         hp->items = narr;
         hp->item_cap = ncap;
     }
-    hp->items[hp->item_count++] = *it;
+    uint32_t idx = (uint32_t)hp->item_count++;
+    hp->items[idx] = *it;
+    hp->items[idx].next_cnid_idx = HFS_IDX_NONE;
+    hp->items[idx].next_parent_idx = HFS_IDX_NONE;
+    hp->items[idx].next_name_idx = HFS_IDX_NONE;
+    if (hp->cnid_head) {
+        if (hp->item_count * 2U > hp->hash_cap) {
+            (void)hfs_rebuild_index(hp);
+        } else {
+            hfs_index_link(hp, idx);
+        }
+    }
     return 0;
 }
 
@@ -604,10 +928,18 @@ static int load_catalog_leaves(hfs_priv_t *hp, char *vol_name_out, size_t vol_na
         node = aex_be32(nbuf);
     }
     free(nbuf);
-    return (hp->item_count > 0) ? 0 : -EINVAL;
+    if (hp->item_count == 0) return -EINVAL;
+    return hfs_rebuild_index(hp);
 }
 
 static hfs_cat_item_t *find_mut_by_cnid(hfs_priv_t *hp, uint32_t cnid) {
+    if (hp->cnid_head && hp->hash_cap > 0) {
+        size_t cb = (size_t)hfs_hash_u32(cnid) & (hp->hash_cap - 1U);
+        for (uint32_t idx = hp->cnid_head[cb]; idx != HFS_IDX_NONE; idx = hp->items[idx].next_cnid_idx) {
+            if (hp->items[idx].cnid == cnid) return &hp->items[idx];
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < hp->item_count; i++) {
         if (hp->items[i].cnid == cnid) return &hp->items[i];
     }
@@ -615,6 +947,13 @@ static hfs_cat_item_t *find_mut_by_cnid(hfs_priv_t *hp, uint32_t cnid) {
 }
 
 static const hfs_cat_item_t *find_by_cnid(const hfs_priv_t *hp, uint32_t cnid) {
+    if (hp->cnid_head && hp->hash_cap > 0) {
+        size_t cb = (size_t)hfs_hash_u32(cnid) & (hp->hash_cap - 1U);
+        for (uint32_t idx = hp->cnid_head[cb]; idx != HFS_IDX_NONE; idx = hp->items[idx].next_cnid_idx) {
+            if (hp->items[idx].cnid == cnid) return &hp->items[idx];
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < hp->item_count; i++) {
         if (hp->items[i].cnid == cnid) return &hp->items[i];
     }
@@ -622,6 +961,18 @@ static const hfs_cat_item_t *find_by_cnid(const hfs_priv_t *hp, uint32_t cnid) {
 }
 
 static const hfs_cat_item_t *find_child_raw(const hfs_priv_t *hp, uint32_t parent_cnid, const char *name) {
+    if (hp->name_head && hp->hash_cap > 0) {
+        size_t nb = (size_t)hfs_hash_parent_name(hp, parent_cnid, name) & (hp->hash_cap - 1U);
+        for (uint32_t idx = hp->name_head[nb]; idx != HFS_IDX_NONE; idx = hp->items[idx].next_name_idx) {
+            const hfs_cat_item_t *it = &hp->items[idx];
+            if (it->parent_cnid != parent_cnid) continue;
+            int match = hp->case_sensitive
+                ? (strcmp(it->name, name) == 0)
+                : (aex_strcasecmp_utf8(it->name, name) == 0);
+            if (match) return it;
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < hp->item_count; i++) {
         if (hp->items[i].parent_cnid != parent_cnid) continue;
         int match = hp->case_sensitive
@@ -633,6 +984,21 @@ static const hfs_cat_item_t *find_child_raw(const hfs_priv_t *hp, uint32_t paren
 }
 
 static hfs_cat_item_t *find_child_mut(hfs_priv_t *hp, uint32_t parent_cnid, const char *name, size_t *out_idx) {
+    if (hp->name_head && hp->hash_cap > 0) {
+        size_t nb = (size_t)hfs_hash_parent_name(hp, parent_cnid, name) & (hp->hash_cap - 1U);
+        for (uint32_t idx = hp->name_head[nb]; idx != HFS_IDX_NONE; idx = hp->items[idx].next_name_idx) {
+            hfs_cat_item_t *it = &hp->items[idx];
+            if (it->parent_cnid != parent_cnid || it->is_hidden_meta) continue;
+            int match = hp->case_sensitive
+                ? (strcmp(it->name, name) == 0)
+                : (aex_strcasecmp_utf8(it->name, name) == 0);
+            if (match) {
+                if (out_idx) *out_idx = (size_t)idx;
+                return it;
+            }
+        }
+        return NULL;
+    }
     for (size_t i = 0; i < hp->item_count; i++) {
         if (hp->items[i].parent_cnid != parent_cnid || hp->items[i].is_hidden_meta) continue;
         int match = hp->case_sensitive
@@ -827,8 +1193,383 @@ static int grow_fork_to_blocks(hfs_priv_t *hp, hfs_fork_t *fk, uint32_t target_b
     return 0;
 }
 
-static void shrink_fork_to_blocks(hfs_priv_t *hp, hfs_fork_t *fk, uint32_t keep_blocks) {
+static int ext_read_node(const hfs_priv_t *hp, uint32_t nid, uint8_t *buf) {
+    size_t got = 0;
+    int rc = read_fork_bytes(hp, 3U, 0, &hp->extents_file, (uint64_t)nid * hp->ext_node_size, hp->ext_node_size, buf, &got);
+    if (rc != 0 || got != hp->ext_node_size) return -EIO;
+    return 0;
+}
+
+static int ext_write_node(const hfs_priv_t *hp, uint32_t nid, const uint8_t *buf) {
+    return write_fork_bytes_ex(hp, 3U, 0, &hp->extents_file, (uint64_t)nid * hp->ext_node_size, hp->ext_node_size, buf);
+}
+
+static void bt_free_node_in_hdr(uint8_t *hdr0, uint16_t nsz, uint32_t nid) {
+    if (aex_be16(hdr0 + 10U) < 3U) return;
+    uint16_t moff = aex_be16(hdr0 + nsz - 6U);
+    uint16_t mend = aex_be16(hdr0 + nsz - 8U);
+    if (moff >= 120U && mend > moff && mend <= nsz - 8U) {
+        bm_set(hdr0 + moff, (size_t)(mend - moff), nid, 0);
+        aex_put_be32(hdr0 + 14U + 26U, aex_be32(hdr0 + 14U + 26U) + 1U);
+    }
+}
+
+/* Forward declarations for node pack/unpack helpers used by both Catalog and Extents B-trees */
+typedef struct {
+    uint8_t *bytes;
+    uint16_t len;
+} bt_rec_t;
+
+static int unpack_bt_node(const uint8_t *nbuf, uint16_t nsz, bt_rec_t *out_recs, uint16_t max_recs, uint16_t *out_cnt);
+static void free_bt_recs(bt_rec_t *recs, uint16_t cnt);
+static int pack_bt_node(uint8_t *nbuf, uint16_t nsz, const bt_rec_t *recs, uint16_t cnt);
+
+static int ext_find_leaf_path(
+    const hfs_priv_t *hp,
+    const uint8_t *hdr0,
+    uint32_t file_cnid,
+    uint8_t fork_type,
+    uint32_t start_block,
+    uint32_t out_path[16],
+    int *out_depth
+) {
+    uint32_t root = aex_be32(hdr0 + 14U + 2U);
+    if (root == 0) root = hp->ext_first_leaf;
+    if (root == 0) return -ENOENT;
+    uint16_t nsz = hp->ext_node_size;
+    uint8_t *nbuf = (uint8_t *)malloc(nsz);
+    if (!nbuf) return -ENOMEM;
+
+    uint32_t cur = root;
+    int d = 0;
+    while (d < 12) {
+        out_path[d++] = cur;
+        if (ext_read_node(hp, cur, nbuf) != 0) { free(nbuf); return -EIO; }
+        int8_t kind = (int8_t)nbuf[8];
+        if (kind == -1) {
+            free(nbuf);
+            *out_depth = d;
+            return 0;
+        }
+        if (kind != 0) { free(nbuf); return -EIO; }
+        uint16_t nrecs = aex_be16(nbuf + 10U);
+        if (nrecs == 0) { free(nbuf); return -EIO; }
+        uint32_t chosen = 0;
+        for (uint16_t r = 0; r < nrecs && 14U + 2U * ((size_t)r + 1U) <= nsz; r++) {
+            uint16_t roff = aex_be16(nbuf + nsz - 2U * (r + 1U));
+            uint32_t rcnid = 0, rsblk = 0;
+            uint8_t rfork = 0;
+            size_t voff = 0;
+            if (parse_ext_key_at(hp, nbuf, roff, &rcnid, &rfork, &rsblk, &voff) != 0) continue;
+            if (voff + 4U > nsz) continue;
+            uint32_t child = aex_be32(nbuf + voff);
+            if (r == 0 || cmp_ext_key_fields(file_cnid, fork_type, start_block, rcnid, rfork, rsblk) >= 0) {
+                chosen = child;
+            } else {
+                break;
+            }
+        }
+        if (chosen == 0) { free(nbuf); return -EIO; }
+        cur = chosen;
+    }
+    free(nbuf);
+    return -ELOOP;
+}
+
+static void ext_refresh_index_key0(
+    const hfs_priv_t *hp,
+    const uint32_t *path,
+    int depth_cnt,
+    uint32_t child_nid,
+    const uint8_t key12[12]
+) {
+    uint16_t nsz = hp->ext_node_size;
+    uint32_t target = child_nid;
+    for (int lvl = depth_cnt - 2; lvl >= 0; lvl--) {
+        uint32_t inid = path[lvl];
+        uint8_t *ibuf = (uint8_t *)malloc(nsz);
+        if (!ibuf) return;
+        if (ext_read_node(hp, inid, ibuf) != 0) { free(ibuf); return; }
+        bt_rec_t recs[512];
+        uint16_t cnt = 0;
+        if (unpack_bt_node(ibuf, nsz, recs, 512U, &cnt) != 0) { free(ibuf); return; }
+        int changed0 = 0;
+        for (uint16_t i = 0; i < cnt; i++) {
+            if (recs[i].len >= 16U && aex_be32(recs[i].bytes + 12U) == target) {
+                memcpy(recs[i].bytes, key12, 12U);
+                if (pack_bt_node(ibuf, nsz, recs, cnt) == 0) (void)ext_write_node(hp, inid, ibuf);
+                if (i == 0) changed0 = 1;
+                break;
+            }
+        }
+        free_bt_recs(recs, cnt);
+        free(ibuf);
+        if (!changed0) break;
+        target = inid;
+    }
+}
+
+static void ext_delete_from_index(
+    hfs_priv_t *hp,
+    uint8_t *hdr0,
+    const uint32_t *path,
+    int level_idx,
+    uint32_t child_nid
+) {
+    uint16_t nsz = hp->ext_node_size;
+    uint32_t inid = path[level_idx];
+    uint8_t *ibuf = (uint8_t *)malloc(nsz);
+    if (!ibuf) return;
+    if (ext_read_node(hp, inid, ibuf) != 0) { free(ibuf); return; }
+
+    bt_rec_t recs[512];
+    uint16_t cnt = 0;
+    if (unpack_bt_node(ibuf, nsz, recs, 512U, &cnt) != 0) { free(ibuf); return; }
+
+    int del_slot = -1;
+    for (uint16_t i = 0; i < cnt; i++) {
+        if (recs[i].len >= 16U && aex_be32(recs[i].bytes + 12U) == child_nid) {
+            del_slot = (int)i;
+            break;
+        }
+    }
+    if (del_slot < 0) { free_bt_recs(recs, cnt); free(ibuf); return; }
+
+    free(recs[del_slot].bytes);
+    for (uint16_t j = (uint16_t)del_slot; j + 1U < cnt; j++) recs[j] = recs[j + 1U];
+    cnt--;
+
+    if (cnt == 0) {
+        uint32_t fl = aex_be32(ibuf + 0U);
+        uint32_t bl = aex_be32(ibuf + 4U);
+        if (bl != 0) {
+            uint8_t *pb = (uint8_t *)malloc(nsz);
+            if (pb && ext_read_node(hp, bl, pb) == 0) {
+                aex_put_be32(pb + 0U, fl);
+                (void)ext_write_node(hp, bl, pb);
+            }
+            free(pb);
+        }
+        if (fl != 0) {
+            uint8_t *nb = (uint8_t *)malloc(nsz);
+            if (nb && ext_read_node(hp, fl, nb) == 0) {
+                aex_put_be32(nb + 4U, bl);
+                (void)ext_write_node(hp, fl, nb);
+            }
+            free(nb);
+        }
+        bt_free_node_in_hdr(hdr0, nsz, inid);
+        free_bt_recs(recs, cnt);
+        free(ibuf);
+        if (level_idx > 0) {
+            ext_delete_from_index(hp, hdr0, path, level_idx - 1, inid);
+        } else {
+            aex_put_be16(hdr0 + 14U + 0U, 0U);
+            aex_put_be32(hdr0 + 14U + 2U, 0U);
+            aex_put_be32(hdr0 + 14U + 10U, 0U);
+            aex_put_be32(hdr0 + 14U + 14U, 0U);
+            hp->ext_root_node = 0;
+            hp->ext_first_leaf = 0;
+        }
+        return;
+    }
+
+    if (cnt == 1U && level_idx == 0) {
+        uint32_t only_child = (recs[0].len >= 16U) ? aex_be32(recs[0].bytes + 12U) : 0U;
+        if (only_child != 0) {
+            uint16_t cur_depth = aex_be16(hdr0 + 14U + 0U);
+            if (cur_depth > 1U) aex_put_be16(hdr0 + 14U + 0U, (uint16_t)(cur_depth - 1U));
+            aex_put_be32(hdr0 + 14U + 2U, only_child);
+            hp->ext_root_node = only_child;
+            bt_free_node_in_hdr(hdr0, nsz, inid);
+            free_bt_recs(recs, cnt);
+            free(ibuf);
+            return;
+        }
+    }
+
+    if (pack_bt_node(ibuf, nsz, recs, cnt) == 0) {
+        (void)ext_write_node(hp, inid, ibuf);
+        if (del_slot == 0 && level_idx > 0 && recs[0].len >= 12U) {
+            uint8_t k0[12];
+            memcpy(k0, recs[0].bytes, 12U);
+            ext_refresh_index_key0(hp, path, level_idx + 1, inid, k0);
+        }
+    }
+    free_bt_recs(recs, cnt);
+    free(ibuf);
+}
+
+/* Free overflow blocks past keep_blocks and update/delete Extents Overflow B-tree records */
+static void shrink_overflow_extents(
+    hfs_priv_t *hp,
+    uint32_t file_cnid,
+    uint8_t fork_type,
+    uint32_t inline_end_blk,
+    uint32_t keep_blocks
+) {
+    if (hp->is_classic || file_cnid == 3U || hp->ext_node_size < 512U) return;
+    if (hp->ext_root_node == 0 && hp->ext_first_leaf == 0) return;
+
+    uint16_t nsz = hp->ext_node_size;
+    uint8_t *hdr0 = (uint8_t *)malloc(nsz);
+    uint8_t *lbuf = (uint8_t *)malloc(nsz);
+    if (!hdr0 || !lbuf) { free(hdr0); free(lbuf); return; }
+    if (ext_read_node(hp, 0U, hdr0) != 0) { free(hdr0); free(lbuf); return; }
+
+    uint32_t search_sblk = inline_end_blk;
+    uint32_t guard = 0;
+    uint32_t max_iters = hp->ext_total_nodes ? (hp->ext_total_nodes * 64U) : 65536U;
+    if (max_iters < 1024U) max_iters = 1024U;
+
+    while (guard++ < max_iters) {
+        uint32_t path[16];
+        int depth = 0;
+        if (ext_find_leaf_path(hp, hdr0, file_cnid, fork_type, search_sblk, path, &depth) != 0) break;
+        uint32_t leaf_nid = path[depth - 1];
+        if (ext_read_node(hp, leaf_nid, lbuf) != 0 || (int8_t)lbuf[8] != -1) break;
+
+        bt_rec_t recs[512];
+        uint16_t cnt = 0;
+        if (unpack_bt_node(lbuf, nsz, recs, 512U, &cnt) != 0) break;
+
+        int hit = -1;
+        uint32_t hit_sblk = 0;
+        for (uint16_t i = 0; i < cnt; i++) {
+            if (recs[i].len < 76U || aex_be16(recs[i].bytes) != 10U) continue;
+            uint8_t rfork = recs[i].bytes[2];
+            uint32_t rcnid = aex_be32(recs[i].bytes + 4U);
+            uint32_t rsblk = aex_be32(recs[i].bytes + 8U);
+            if (rcnid > file_cnid || (rcnid == file_cnid && rfork > fork_type)) break;
+            if (rcnid == file_cnid && rfork == fork_type && rsblk >= search_sblk) {
+                hit = (int)i;
+                hit_sblk = rsblk;
+                break;
+            }
+        }
+
+        if (hit < 0) {
+            /* Advance to next leaf if search_sblk sits right at the boundary */
+            uint32_t next_leaf = aex_be32(lbuf + 0U);
+            free_bt_recs(recs, cnt);
+            if (next_leaf == 0) break;
+            if (ext_read_node(hp, next_leaf, lbuf) != 0 || (int8_t)lbuf[8] != -1) break;
+            if (unpack_bt_node(lbuf, nsz, recs, 512U, &cnt) != 0) break;
+            int found_next = 0;
+            for (uint16_t i = 0; i < cnt; i++) {
+                if (recs[i].len < 76U || aex_be16(recs[i].bytes) != 10U) continue;
+                uint8_t rfork = recs[i].bytes[2];
+                uint32_t rcnid = aex_be32(recs[i].bytes + 4U);
+                uint32_t rsblk = aex_be32(recs[i].bytes + 8U);
+                if (rcnid == file_cnid && rfork == fork_type && rsblk >= search_sblk) {
+                    search_sblk = rsblk;
+                    found_next = 1;
+                }
+                break;
+            }
+            free_bt_recs(recs, cnt);
+            if (!found_next) break;
+            continue;
+        }
+
+        /* Process this overflow extent record (8 extents starting at recs[hit].bytes + 12) */
+        uint32_t seen = hit_sblk;
+        int any_kept = 0;
+        for (int e = 0; e < 8; e++) {
+            uint8_t *ep = recs[hit].bytes + 12U + (size_t)e * 8U;
+            uint32_t sb = aex_be32(ep);
+            uint32_t bc = aex_be32(ep + 4U);
+            if (bc == 0) break;
+            if (seen >= keep_blocks) {
+                for (uint32_t k = 0; k < bc; k++) bm_set(hp->alloc_bitmap, hp->alloc_bitmap_len, sb + k, 0);
+                hp->free_blocks += bc;
+                hp->dirty_bitmap = 1;
+                aex_put_be32(ep, 0U);
+                aex_put_be32(ep + 4U, 0U);
+            } else if (seen + bc > keep_blocks) {
+                uint32_t keep_here = keep_blocks - seen;
+                uint32_t drop = bc - keep_here;
+                for (uint32_t k = 0; k < drop; k++) bm_set(hp->alloc_bitmap, hp->alloc_bitmap_len, sb + keep_here + k, 0);
+                hp->free_blocks += drop;
+                hp->dirty_bitmap = 1;
+                aex_put_be32(ep + 4U, keep_here);
+                any_kept = 1;
+            } else {
+                any_kept = 1;
+            }
+            seen += bc;
+        }
+
+        uint32_t next_sblk = (seen > hit_sblk) ? seen : (hit_sblk + 1U);
+        if (any_kept) {
+            if (pack_bt_node(lbuf, nsz, recs, cnt) == 0) (void)ext_write_node(hp, leaf_nid, lbuf);
+            free_bt_recs(recs, cnt);
+        } else {
+            /* Delete entire overflow record from Extents Overflow B-tree */
+            free(recs[hit].bytes);
+            for (uint16_t j = (uint16_t)hit; j + 1U < cnt; j++) recs[j] = recs[j + 1U];
+            cnt--;
+            uint32_t ltot = aex_be32(hdr0 + 14U + 6U);
+            if (ltot > 0) aex_put_be32(hdr0 + 14U + 6U, ltot - 1U);
+
+            if (cnt == 0 && depth >= 2) {
+                uint32_t fl = aex_be32(lbuf + 0U);
+                uint32_t bl = aex_be32(lbuf + 4U);
+                if (bl != 0) {
+                    uint8_t *pb = (uint8_t *)malloc(nsz);
+                    if (pb && ext_read_node(hp, bl, pb) == 0) {
+                        aex_put_be32(pb + 0U, fl);
+                        (void)ext_write_node(hp, bl, pb);
+                    }
+                    free(pb);
+                } else {
+                    aex_put_be32(hdr0 + 14U + 10U, fl);
+                    hp->ext_first_leaf = fl;
+                }
+                if (fl != 0) {
+                    uint8_t *nb = (uint8_t *)malloc(nsz);
+                    if (nb && ext_read_node(hp, fl, nb) == 0) {
+                        aex_put_be32(nb + 4U, bl);
+                        (void)ext_write_node(hp, fl, nb);
+                    }
+                    free(nb);
+                } else {
+                    aex_put_be32(hdr0 + 14U + 14U, bl);
+                }
+                bt_free_node_in_hdr(hdr0, nsz, leaf_nid);
+                ext_delete_from_index(hp, hdr0, path, depth - 2, leaf_nid);
+            } else {
+                uint8_t k0[12];
+                int has_k0 = (cnt > 0 && recs[0].len >= 12U);
+                if (has_k0) memcpy(k0, recs[0].bytes, 12U);
+                if (pack_bt_node(lbuf, nsz, recs, cnt) == 0) {
+                    (void)ext_write_node(hp, leaf_nid, lbuf);
+                    if (hit == 0 && has_k0 && depth >= 2) {
+                        ext_refresh_index_key0(hp, path, depth, leaf_nid, k0);
+                    }
+                }
+            }
+            (void)ext_write_node(hp, 0U, hdr0);
+            free_bt_recs(recs, cnt);
+        }
+
+        if (next_sblk <= search_sblk) break;
+        search_sblk = next_sblk;
+    }
+
+    free(hdr0);
+    free(lbuf);
+}
+
+static void shrink_fork_to_blocks(
+    hfs_priv_t *hp,
+    uint32_t file_cnid,
+    uint8_t fork_type,
+    hfs_fork_t *fk,
+    uint32_t keep_blocks
+) {
     if (fk->total_blocks <= keep_blocks) return;
+    uint32_t orig_total = fk->total_blocks;
     uint32_t seen = 0;
     for (int i = 0; i < 8; i++) {
         uint32_t cnt = fk->extents[i].block_count;
@@ -853,6 +1594,9 @@ static void shrink_fork_to_blocks(hfs_priv_t *hp, hfs_fork_t *fk, uint32_t keep_
             hp->dirty_bitmap = 1;
         }
         seen += cnt;
+    }
+    if (orig_total > seen) {
+        shrink_overflow_extents(hp, file_cnid, fork_type, seen, keep_blocks);
     }
     fk->total_blocks = keep_blocks;
 }
@@ -971,11 +1715,6 @@ static void encode_file_val(const hfs_cat_item_t *it, uint8_t out248[248]) {
     write_hfsplus_fork(out248 + 168U, &it->rsrc_fork);
 }
 
-typedef struct {
-    uint8_t *bytes;
-    uint16_t len;
-} bt_rec_t;
-
 static int cat_read_node(const hfs_priv_t *hp, uint32_t nid, uint8_t *buf) {
     size_t got = 0;
     int rc = read_fork_bytes(hp, 4U, 0, &hp->catalog_file, (uint64_t)nid * hp->cat_node_size, hp->cat_node_size, buf, &got);
@@ -984,7 +1723,7 @@ static int cat_read_node(const hfs_priv_t *hp, uint32_t nid, uint8_t *buf) {
 }
 
 static int cat_write_node(const hfs_priv_t *hp, uint32_t nid, const uint8_t *buf) {
-    return write_fork_bytes(hp, &hp->catalog_file, (uint64_t)nid * hp->cat_node_size, hp->cat_node_size, buf);
+    return write_fork_bytes_ex(hp, 4U, 0, &hp->catalog_file, (uint64_t)nid * hp->cat_node_size, hp->cat_node_size, buf);
 }
 
 static int unpack_bt_node(const uint8_t *nbuf, uint16_t nsz, bt_rec_t *out_recs, uint16_t max_recs, uint16_t *out_cnt) {
@@ -1003,7 +1742,7 @@ static int unpack_bt_node(const uint8_t *nbuf, uint16_t nsz, bt_rec_t *out_recs,
             return -EIO;
         }
         uint16_t rlen = (uint16_t)(next_off - roff);
-        out_recs[r].bytes = (uint8_t *)malloc(rlen ? rlen : 1U);
+        out_recs[r].bytes = (uint8_t *)calloc(1U, rlen ? rlen : 1U);
         if (!out_recs[r].bytes) {
             for (uint16_t k = 0; k < r; k++) free(out_recs[k].bytes);
             return -ENOMEM;
@@ -1541,6 +2280,107 @@ static int cat_btree_upsert(
     return rc;
 }
 
+static void cat_delete_from_index(
+    hfs_priv_t *hp,
+    uint8_t *hdr0,
+    const uint32_t *path,
+    int level_idx,
+    uint32_t child_nid
+) {
+    uint16_t nsz = hp->cat_node_size;
+    uint32_t inid = path[level_idx];
+    uint8_t *ibuf = (uint8_t *)malloc(nsz);
+    if (!ibuf) return;
+    if (cat_read_node(hp, inid, ibuf) != 0) { free(ibuf); return; }
+
+    bt_rec_t irecs[512];
+    uint16_t icnt = 0;
+    if (unpack_bt_node(ibuf, nsz, irecs, 512U, &icnt) != 0) { free(ibuf); return; }
+
+    int del_slot = -1;
+    for (uint16_t i = 0; i < icnt; i++) {
+        if (index_rec_child(&irecs[i]) == child_nid) {
+            del_slot = (int)i;
+            break;
+        }
+    }
+    if (del_slot < 0) { free_bt_recs(irecs, icnt); free(ibuf); return; }
+
+    free(irecs[del_slot].bytes);
+    for (uint16_t j = (uint16_t)del_slot; j + 1U < icnt; j++) irecs[j] = irecs[j + 1U];
+    icnt--;
+
+    if (icnt == 0) {
+        /* Never write a 0-record index node: unlink from sibling chain, free node, and propagate up */
+        uint32_t fl = aex_be32(ibuf + 0U);
+        uint32_t bl = aex_be32(ibuf + 4U);
+        if (bl != 0) {
+            uint8_t *pb = (uint8_t *)malloc(nsz);
+            if (pb && cat_read_node(hp, bl, pb) == 0) {
+                aex_put_be32(pb + 0U, fl);
+                (void)cat_write_node(hp, bl, pb);
+            }
+            free(pb);
+        }
+        if (fl != 0) {
+            uint8_t *nb = (uint8_t *)malloc(nsz);
+            if (nb && cat_read_node(hp, fl, nb) == 0) {
+                aex_put_be32(nb + 4U, bl);
+                (void)cat_write_node(hp, fl, nb);
+            }
+            free(nb);
+        }
+        bt_free_node_in_hdr(hdr0, nsz, inid);
+        free_bt_recs(irecs, icnt);
+        free(ibuf);
+        if (level_idx > 0) {
+            cat_delete_from_index(hp, hdr0, path, level_idx - 1, inid);
+        } else {
+            aex_put_be16(hdr0 + 14U + 0U, 0U);
+            aex_put_be32(hdr0 + 14U + 2U, 0U);
+            aex_put_be32(hdr0 + 14U + 10U, 0U);
+            aex_put_be32(hdr0 + 14U + 14U, 0U);
+            hp->cat_root_node = 0;
+            hp->cat_first_leaf = 0;
+        }
+        return;
+    }
+
+    if (icnt == 1U && level_idx == 0) {
+        /* Collapse single-child root index node */
+        uint32_t only_child = index_rec_child(&irecs[0]);
+        if (only_child != 0) {
+            uint16_t cur_depth = aex_be16(hdr0 + 14U + 0U);
+            if (cur_depth > 1U) aex_put_be16(hdr0 + 14U + 0U, (uint16_t)(cur_depth - 1U));
+            aex_put_be32(hdr0 + 14U + 2U, only_child);
+            hp->cat_root_node = only_child;
+            bt_free_node_in_hdr(hdr0, nsz, inid);
+            free_bt_recs(irecs, icnt);
+            free(ibuf);
+            return;
+        }
+    }
+
+    if (pack_bt_node(ibuf, nsz, irecs, icnt) == 0) {
+        (void)cat_write_node(hp, inid, ibuf);
+        /* If key 0 of this index node changed at depth >= 3 (level_idx > 0), refresh ancestors */
+        if (del_slot == 0 && level_idx > 0 && irecs[0].len >= 8U) {
+            uint16_t nchars = aex_be16(irecs[0].bytes + 6U);
+            if (nchars <= 255U) {
+                uint16_t rklen = (uint16_t)(6U + nchars * 2U);
+                if (2U + (size_t)rklen <= irecs[0].len) {
+                    uint8_t norm_k0[520];
+                    aex_put_be16(norm_k0, rklen);
+                    memcpy(norm_k0 + 2U, irecs[0].bytes + 2U, rklen);
+                    cat_refresh_index_key0(hp, path, level_idx + 1, inid, norm_k0);
+                }
+            }
+        }
+    }
+    free_bt_recs(irecs, icnt);
+    free(ibuf);
+}
+
 static int cat_btree_delete(hfs_priv_t *hp, const uint8_t *key) {
     uint16_t nsz = hp->cat_node_size;
     uint8_t *hdr0 = (uint8_t *)malloc(nsz);
@@ -1590,7 +2430,7 @@ static int cat_btree_delete(hfs_priv_t *hp, const uint8_t *key) {
     if (leaf_recs_tot > 0) aex_put_be32(hdr0 + 14U + 6U, leaf_recs_tot - 1U);
 
     if (cnt == 0 && depth >= 2) {
-        /* Unlink empty leaf node from doubly-linked leaf chain and parent index */
+        /* Unlink empty leaf node from doubly-linked leaf chain and recursively clean up parent indices */
         uint32_t fl = aex_be32(lbuf + 0U);
         uint32_t bl = aex_be32(lbuf + 4U);
         if (bl != 0) {
@@ -1615,38 +2455,9 @@ static int cat_btree_delete(hfs_priv_t *hp, const uint8_t *key) {
             aex_put_be32(hdr0 + 14U + 14U, bl);
         }
 
-        /* Remove pointer from parent index node */
-        uint32_t inid = path[depth - 2];
-        uint8_t *ibuf = (uint8_t *)malloc(nsz);
-        if (ibuf && cat_read_node(hp, inid, ibuf) == 0) {
-            bt_rec_t irecs[512];
-            uint16_t icnt = 0;
-            if (unpack_bt_node(ibuf, nsz, irecs, 512U, &icnt) == 0) {
-                for (uint16_t i = 0; i < icnt; i++) {
-                    if (index_rec_child(&irecs[i]) == leaf_nid) {
-                        free(irecs[i].bytes);
-                        for (uint16_t j = i; j + 1U < icnt; j++) irecs[j] = irecs[j + 1U];
-                        icnt--;
-                        if (pack_bt_node(ibuf, nsz, irecs, icnt) == 0) {
-                            (void)cat_write_node(hp, inid, ibuf);
-                        }
-                        break;
-                    }
-                }
-                free_bt_recs(irecs, icnt);
-            }
-        }
-        free(ibuf);
-
-        /* Release leaf_nid in Header Node 0 Map Record */
-        if (aex_be16(hdr0 + 10U) >= 3U) {
-            uint16_t moff = aex_be16(hdr0 + nsz - 6U);
-            uint16_t mend = aex_be16(hdr0 + nsz - 8U);
-            if (moff >= 120U && mend > moff && mend <= nsz - 8U) {
-                bm_set(hdr0 + moff, (size_t)(mend - moff), leaf_nid, 0);
-                aex_put_be32(hdr0 + 14U + 26U, aex_be32(hdr0 + 14U + 26U) + 1U);
-            }
-        }
+        /* Release leaf_nid and recursively remove pointer from parent index nodes */
+        bt_free_node_in_hdr(hdr0, nsz, leaf_nid);
+        cat_delete_from_index(hp, hdr0, path, depth - 2, leaf_nid);
     } else {
         uint8_t k0[520];
         int has_k0 = (cnt > 0);
@@ -1712,7 +2523,7 @@ static int hfs_sync_op(void *priv) {
         if ((uint64_t)max_bm > hp->allocation_file.logical_size) {
             max_bm = (size_t)hp->allocation_file.logical_size;
         }
-        int rc = write_fork_bytes(hp, &hp->allocation_file, 0ULL, max_bm, hp->alloc_bitmap);
+        int rc = write_fork_bytes_ex(hp, 6U, 0, &hp->allocation_file, 0ULL, max_bm, hp->alloc_bitmap);
         if (rc != 0) return rc;
         hp->dirty_bitmap = 0;
     }
@@ -1798,9 +2609,9 @@ static int hfs_create_entry(
             rc = grow_fork_to_blocks(hp, &it.data_fork, need_blks, 1);
             if (rc != 0) return rc;
             it.data_fork.logical_size = slen;
-            rc = write_fork_bytes(hp, &it.data_fork, 0ULL, slen, symlink_target);
+            rc = write_fork_bytes_ex(hp, it.cnid, 0x00U, &it.data_fork, 0ULL, slen, symlink_target);
             if (rc != 0) {
-                shrink_fork_to_blocks(hp, &it.data_fork, 0U);
+                shrink_fork_to_blocks(hp, it.cnid, 0x00U, &it.data_fork, 0U);
                 return rc;
             }
         }
@@ -1811,15 +2622,29 @@ static int hfs_create_entry(
 
     rc = sync_item_to_catalog(hp, &it);
     if (rc != 0) {
-        shrink_fork_to_blocks(hp, &it.data_fork, 0U);
+        shrink_fork_to_blocks(hp, it.cnid, 0x00U, &it.data_fork, 0U);
         return rc;
     }
     rc = sync_thread_to_catalog(hp, &it);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        uint8_t rollback_key[520];
+        build_cat_key(it.parent_cnid, it.name, rollback_key);
+        (void)cat_btree_delete(hp, rollback_key);
+        shrink_fork_to_blocks(hp, it.cnid, 0x00U, &it.data_fork, 0U);
+        return rc;
+    }
 
     /* Re-find parent pointer before append in case realloc moves items */
     rc = append_cat_item(hp, &it);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        uint8_t rollback_key[520], rollback_tkey[520];
+        build_cat_key(it.parent_cnid, it.name, rollback_key);
+        build_cat_key(it.cnid, "", rollback_tkey);
+        (void)cat_btree_delete(hp, rollback_key);
+        (void)cat_btree_delete(hp, rollback_tkey);
+        shrink_fork_to_blocks(hp, it.cnid, 0x00U, &it.data_fork, 0U);
+        return rc;
+    }
 
     parent = find_mut_by_cnid(hp, (uint32_t)dir_ino);
     if (parent) {
@@ -1870,7 +2695,7 @@ static int hfs_write_op(void *priv, uint64_t ino, uint64_t offset, size_t length
     rc = grow_fork_to_blocks(hp, &it->data_fork, need_blks, 1);
     if (rc != 0) return rc;
 
-    rc = write_fork_bytes(hp, &it->data_fork, offset, length, buffer);
+    rc = write_fork_bytes_ex(hp, it->cnid, 0x00U, &it->data_fork, offset, length, buffer);
     if (rc != 0) return rc;
 
     if (end_off > it->data_fork.logical_size) {
@@ -1902,14 +2727,14 @@ static int hfs_truncate_op(void *priv, uint64_t ino, uint64_t new_size) {
         rc = grow_fork_to_blocks(hp, &it->data_fork, need_blks, 1);
         if (rc != 0) return rc;
     } else if (need_blks < it->data_fork.total_blocks) {
-        shrink_fork_to_blocks(hp, &it->data_fork, need_blks);
+        shrink_fork_to_blocks(hp, it->cnid, 0x00U, &it->data_fork, need_blks);
     }
 
     if (new_size < it->data_fork.logical_size && (new_size % hp->block_size) != 0 && need_blks > 0) {
         size_t tail = hp->block_size - (size_t)(new_size % hp->block_size);
         uint8_t *zeros = (uint8_t *)calloc(1, tail);
         if (zeros) {
-            (void)write_fork_bytes(hp, &it->data_fork, new_size, tail, zeros);
+            (void)write_fork_bytes_ex(hp, it->cnid, 0x00U, &it->data_fork, new_size, tail, zeros);
             free(zeros);
         }
     }
@@ -1933,8 +2758,15 @@ static int hfs_remove_entry(hfs_priv_t *hp, uint64_t dir_ino, const char *name, 
 
     if (want_dir) {
         if (victim->rec_type != 1U) return -ENOTDIR;
-        for (size_t i = 0; i < hp->item_count; i++) {
-            if (hp->items[i].parent_cnid == victim->cnid) return -ENOTEMPTY;
+        if (hp->parent_head && hp->hash_cap > 0) {
+            size_t pb = (size_t)hfs_hash_u32(victim->cnid) & (hp->hash_cap - 1U);
+            for (uint32_t ci = hp->parent_head[pb]; ci != HFS_IDX_NONE; ci = hp->items[ci].next_parent_idx) {
+                if (hp->items[ci].parent_cnid == victim->cnid) return -ENOTEMPTY;
+            }
+        } else {
+            for (size_t i = 0; i < hp->item_count; i++) {
+                if (hp->items[i].parent_cnid == victim->cnid) return -ENOTEMPTY;
+            }
         }
     } else {
         if (victim->rec_type == 1U) return -EISDIR;
@@ -1943,23 +2775,36 @@ static int hfs_remove_entry(hfs_priv_t *hp, uint64_t dir_ino, const char *name, 
     int rc = mark_volume_dirty(hp);
     if (rc != 0) return rc;
 
-    if (victim->rec_type == 2U) {
-        if (hp->decmp_cache_valid && hp->decmp_cache_ino == (uint64_t)victim->cnid) {
-            hfs_invalidate_decmp_cache(hp);
-        }
-        shrink_fork_to_blocks(hp, &victim->data_fork, 0U);
-        shrink_fork_to_blocks(hp, &victim->rsrc_fork, 0U);
-    }
-
+    /* Delete catalog entry & thread record BEFORE freeing fork blocks so a B-tree error
+       never leaves the catalog referencing freed allocation blocks. */
     uint8_t key[520], tkey[520];
     build_cat_key(victim->parent_cnid, victim->name, key);
     build_cat_key(victim->cnid, "", tkey);
     rc = cat_btree_delete(hp, key);
     if (rc != 0) return rc;
-    (void)cat_btree_delete(hp, tkey);
+    int trc = cat_btree_delete(hp, tkey);
+    if (trc != 0 && trc != -ENOENT) {
+        (void)sync_item_to_catalog(hp, victim);
+        return trc;
+    }
+
+    if (victim->rec_type == 2U) {
+        if (hp->decmp_cache_valid && hp->decmp_cache_ino == (uint64_t)victim->cnid) {
+            hfs_invalidate_decmp_cache(hp);
+        }
+        shrink_fork_to_blocks(hp, victim->cnid, 0x00U, &victim->data_fork, 0U);
+        shrink_fork_to_blocks(hp, victim->cnid, 0xFFU, &victim->rsrc_fork, 0U);
+    }
 
     uint16_t rtype = victim->rec_type;
-    for (size_t i = idx; i + 1U < hp->item_count; i++) hp->items[i] = hp->items[i + 1U];
+    /* O(1) swap-with-last removal while keeping all hash buckets consistent */
+    hfs_index_unlink(hp, (uint32_t)idx);
+    size_t last = hp->item_count - 1U;
+    if (idx != last) {
+        hfs_index_unlink(hp, (uint32_t)last);
+        hp->items[idx] = hp->items[last];
+        hfs_index_link(hp, (uint32_t)idx);
+    }
     hp->item_count--;
 
     parent = find_mut_by_cnid(hp, (uint32_t)dir_ino);
@@ -2012,20 +2857,47 @@ static int hfs_rename_op(void *priv, uint64_t old_dir_ino, const char *old_name,
     int rc = mark_volume_dirty(hp);
     if (rc != 0) return rc;
 
-    uint8_t old_key[520];
-    build_cat_key(src->parent_cnid, src->name, old_key);
-    rc = cat_btree_delete(hp, old_key);
-    if (rc != 0) return rc;
-
     uint32_t prev_parent = src->parent_cnid;
-    src->parent_cnid = (uint32_t)new_dir_ino;
-    snprintf(src->name, sizeof(src->name), "%s", new_name);
-    src->ctime = (int64_t)time(NULL);
+    char prev_name[256];
+    snprintf(prev_name, sizeof(prev_name), "%s", src->name);
+    int64_t prev_ctime = src->ctime;
 
-    rc = sync_item_to_catalog(hp, src);
+    uint8_t old_key[520], new_key[520];
+    build_cat_key(prev_parent, prev_name, old_key);
+    build_cat_key((uint32_t)new_dir_ino, new_name, new_key);
+    int same_bt_key = (cmp_cat_keys(hp, old_key, new_key) == 0);
+
+    hfs_cat_item_t updated = *src;
+    updated.parent_cnid = (uint32_t)new_dir_ino;
+    snprintf(updated.name, sizeof(updated.name), "%s", new_name);
+    updated.ctime = (int64_t)time(NULL);
+
+    /* Upsert new catalog record FIRST so on failure the old catalog record stays intact */
+    rc = sync_item_to_catalog(hp, &updated);
     if (rc != 0) return rc;
-    rc = sync_thread_to_catalog(hp, src);
-    if (rc != 0) return rc;
+
+    rc = sync_thread_to_catalog(hp, &updated);
+    if (rc != 0) {
+        if (same_bt_key) (void)sync_item_to_catalog(hp, src);
+        else (void)cat_btree_delete(hp, new_key);
+        return rc;
+    }
+
+    if (!same_bt_key) {
+        rc = cat_btree_delete(hp, old_key);
+        if (rc != 0) {
+            (void)cat_btree_delete(hp, new_key);
+            (void)sync_thread_to_catalog(hp, src);
+            return rc;
+        }
+    }
+
+    hfs_index_unlink(hp, (uint32_t)src_idx);
+    src->parent_cnid = updated.parent_cnid;
+    snprintf(src->name, sizeof(src->name), "%s", updated.name);
+    src->ctime = updated.ctime;
+    hfs_index_link(hp, (uint32_t)src_idx);
+    (void)prev_ctime;
 
     if (prev_parent != (uint32_t)new_dir_ino) {
         old_parent = find_mut_by_cnid(hp, prev_parent);
@@ -2063,8 +2935,8 @@ static int hfs_utimens_op(void *priv, uint64_t ino, int64_t atime_sec, int64_t m
     if (!it) return -ENOENT;
     int rc = mark_volume_dirty(hp);
     if (rc != 0) return rc;
-    if (atime_sec > 0) it->atime = atime_sec;
-    if (mtime_sec > 0) it->mtime = mtime_sec;
+    if (atime_sec != 0) it->atime = atime_sec;
+    if (mtime_sec != 0) it->mtime = mtime_sec;
     it->ctime = (int64_t)time(NULL);
     return sync_item_to_catalog(hp, it);
 }
@@ -2076,6 +2948,9 @@ static void hfs_close_priv(void *priv) {
     if (!hp) return;
     hfs_invalidate_decmp_cache(hp);
     free(hp->alloc_bitmap);
+    free(hp->cnid_head);
+    free(hp->parent_head);
+    free(hp->name_head);
     free(hp->items);
     free(hp);
 }
@@ -2142,6 +3017,21 @@ static int hfs_readdir(void *priv, uint64_t dir_ino, aex_readdir_cb cb, void *us
     const hfs_cat_item_t *dir = resolve_ino(hp, dir_ino);
     if (!dir || dir->rec_type != 1U) return -ENOTDIR;
 
+    if (hp->parent_head && hp->hash_cap > 0) {
+        size_t pb = (size_t)hfs_hash_u32(dir->cnid) & (hp->hash_cap - 1U);
+        for (uint32_t idx = hp->parent_head[pb]; idx != HFS_IDX_NONE; idx = hp->items[idx].next_parent_idx) {
+            const hfs_cat_item_t *child = &hp->items[idx];
+            if (child->parent_cnid != dir->cnid) continue;
+            if (child->is_hidden_meta) continue;
+            if (!child->name[0]) continue;
+            uint64_t pub_ino = 0;
+            const hfs_cat_item_t *resolved = resolve_item_target(hp, child, &pub_ino);
+            if (!resolved) continue;
+            if (cb(user_ctx, child->name, pub_ino, item_ftype(resolved)) != 0) break;
+        }
+        return 0;
+    }
+
     for (size_t i = 0; i < hp->item_count; i++) {
         const hfs_cat_item_t *child = &hp->items[i];
         if (child->parent_cnid != dir->cnid) continue;
@@ -2160,6 +3050,24 @@ static int hfs_lookup(void *priv, uint64_t dir_ino, const char *name, uint64_t *
     const hfs_priv_t *hp = (const hfs_priv_t *)priv;
     const hfs_cat_item_t *dir = resolve_ino(hp, dir_ino);
     if (!dir || dir->rec_type != 1U) return -ENOTDIR;
+
+    if (hp->name_head && hp->hash_cap > 0) {
+        size_t nb = (size_t)hfs_hash_parent_name(hp, dir->cnid, name) & (hp->hash_cap - 1U);
+        for (uint32_t idx = hp->name_head[nb]; idx != HFS_IDX_NONE; idx = hp->items[idx].next_name_idx) {
+            const hfs_cat_item_t *child = &hp->items[idx];
+            if (child->parent_cnid != dir->cnid || child->is_hidden_meta) continue;
+            int match = hp->case_sensitive
+                ? (strcmp(child->name, name) == 0)
+                : (aex_strcasecmp_utf8(child->name, name) == 0);
+            if (match) {
+                uint64_t pub_ino = 0;
+                if (!resolve_item_target(hp, child, &pub_ino)) return -ENOENT;
+                *out_ino = pub_ino;
+                return 0;
+            }
+        }
+        return -ENOENT;
+    }
 
     for (size_t i = 0; i < hp->item_count; i++) {
         const hfs_cat_item_t *child = &hp->items[i];
@@ -2214,30 +3122,33 @@ static int hfs_read_data(
             size_t rlen = 0;
             if (it->rsrc_fork.logical_size > 0 && it->rsrc_fork.logical_size <= (64ULL << 20)) {
                 rbuf = (uint8_t *)malloc((size_t)it->rsrc_fork.logical_size);
-                if (rbuf) (void)read_fork_bytes(hp, it->cnid, 0xFFU, &it->rsrc_fork, 0, (size_t)it->rsrc_fork.logical_size, rbuf, &rlen);
+                if (!rbuf) { free(xa); return -ENOMEM; }
+                int rrc = read_fork_bytes(hp, it->cnid, 0xFFU, &it->rsrc_fork, 0, (size_t)it->rsrc_fork.logical_size, rbuf, &rlen);
+                if (rrc != 0) { free(xa); free(rbuf); return rrc; }
             }
             uint8_t *decomp = NULL;
             size_t decomp_len = 0;
             int rc = aex_decmpfs_decompress(xa, xalen, rbuf, rlen, 0, &decomp, &decomp_len);
             free(xa);
             free(rbuf);
-            if (rc == 0 && decomp) {
-                hfs_invalidate_decmp_cache(hp);
-                hp->decmp_cache_buf = decomp;
-                hp->decmp_cache_len = decomp_len;
-                hp->decmp_cache_ino = ino;
-                hp->decmp_cache_valid = 1;
-                if (offset >= decomp_len) {
-                    *out_read = 0;
-                } else {
-                    size_t avail = decomp_len - (size_t)offset;
-                    if (avail > length) avail = length;
-                    memcpy(buffer, decomp + (size_t)offset, avail);
-                    *out_read = avail;
-                }
-                return 0;
+            if (rc != 0 || !decomp) {
+                free(decomp);
+                return (rc != 0) ? rc : -EIO;
             }
-            free(decomp);
+            hfs_invalidate_decmp_cache(hp);
+            hp->decmp_cache_buf = decomp;
+            hp->decmp_cache_len = decomp_len;
+            hp->decmp_cache_ino = ino;
+            hp->decmp_cache_valid = 1;
+            if (offset >= decomp_len) {
+                *out_read = 0;
+            } else {
+                size_t avail = decomp_len - (size_t)offset;
+                if (avail > length) avail = length;
+                memcpy(buffer, decomp + (size_t)offset, avail);
+                *out_read = avail;
+            }
+            return 0;
         }
     }
 
@@ -2411,8 +3322,8 @@ int aex_hfs_open(aex_t *h, int want_writable) {
         parse_hfsplus_fork(vh + 192U, &hp->extents_file);
         parse_hfsplus_fork(vh + 272U, &hp->catalog_file);
         parse_hfsplus_fork(vh + 352U, &hp->attrs_file);
-        (void)read_btree_header(hp, 3U, &hp->extents_file, &hp->ext_node_size, &hp->ext_first_leaf, NULL, NULL);
-        if (read_btree_header(hp, 4U, &hp->catalog_file, &hp->cat_node_size, &hp->cat_first_leaf, &hp->cat_bt_attrs, &hp->cat_max_key_len) != 0) {
+        (void)read_btree_header(hp, 3U, &hp->extents_file, &hp->ext_node_size, &hp->ext_root_node, &hp->ext_first_leaf, &hp->ext_total_nodes, NULL, NULL);
+        if (read_btree_header(hp, 4U, &hp->catalog_file, &hp->cat_node_size, &hp->cat_root_node, &hp->cat_first_leaf, &hp->cat_total_nodes, &hp->cat_bt_attrs, &hp->cat_max_key_len) != 0) {
             free(hp);
             return -EINVAL;
         }
@@ -2423,7 +3334,7 @@ int aex_hfs_open(aex_t *h, int want_writable) {
                 hp->case_sensitive = (chdr[51] == 0xBCU) ? 1 : 0;
             }
         }
-        (void)read_btree_header(hp, 8U, &hp->attrs_file, &hp->att_node_size, &hp->att_first_leaf, NULL, NULL);
+        (void)read_btree_header(hp, 8U, &hp->attrs_file, &hp->att_node_size, &hp->att_root_node, &hp->att_first_leaf, &hp->att_total_nodes, NULL, NULL);
         h->kind = AEX_FS_HFSPLUS;
     } else if (sig == 0x4244U) {
         if (want_writable) {
@@ -2445,8 +3356,8 @@ int aex_hfs_open(aex_t *h, int want_writable) {
 
         parse_classic_ext_rec(vh + 134U, aex_be32(vh + 130U), hp->block_size, &hp->extents_file);
         parse_classic_ext_rec(vh + 150U, aex_be32(vh + 146U), hp->block_size, &hp->catalog_file);
-        (void)read_btree_header(hp, 3U, &hp->extents_file, &hp->ext_node_size, &hp->ext_first_leaf, NULL, NULL);
-        if (read_btree_header(hp, 4U, &hp->catalog_file, &hp->cat_node_size, &hp->cat_first_leaf, NULL, NULL) != 0) {
+        (void)read_btree_header(hp, 3U, &hp->extents_file, &hp->ext_node_size, &hp->ext_root_node, &hp->ext_first_leaf, &hp->ext_total_nodes, NULL, NULL);
+        if (read_btree_header(hp, 4U, &hp->catalog_file, &hp->cat_node_size, &hp->cat_root_node, &hp->cat_first_leaf, &hp->cat_total_nodes, NULL, NULL) != 0) {
             free(hp);
             return -EINVAL;
         }

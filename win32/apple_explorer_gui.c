@@ -40,7 +40,7 @@
 #define WM_APP_SCAN_DONE    (WM_APP + 3)
 
 typedef struct {
-    char     full_path[1024];
+    char     full_path[4096];
     uint64_t ino;
 } tree_node_data_t;
 
@@ -54,7 +54,7 @@ typedef struct {
 } file_row_t;
 
 typedef struct {
-    char                path[1024];
+    char                path[4096];
     char                password[256];
     int                 vol_idx;
     char                snap_name[256];
@@ -71,8 +71,8 @@ typedef struct {
 
 typedef struct {
     aex_t *fs;
-    char   src[1400];
-    char   dst[1400];
+    char   src[4096];
+    char   dst[4096];
     int    is_all;
     int    rc;
 } extract_job_t;
@@ -84,22 +84,23 @@ typedef struct {
 } scan_job_t;
 
 static struct {
-    HWND        hwndMain;
-    HWND        hwndTree;
-    HWND        hwndList;
-    HWND        hwndCombo;
-    HWND        hwndStatus;
-    HFONT       hFont;
+    HWND          hwndMain;
+    HWND          hwndTree;
+    HWND          hwndList;
+    HWND          hwndCombo;
+    HWND          hwndStatus;
+    HFONT         hFont;
 
-    int         busy;
-    HANDLE      hWorker;
+    int           busy;
+    volatile LONG shutting_down;
+    HANDLE        hWorker;
 
-    char        currentTarget[1024];
-    char        currentPassword[256];
-    char        currentDirPath[1024];
-    int         currentVolIdx;
-    char        currentSnapName[256];
-    aex_t      *fs;
+    char          currentTarget[4096];
+    char          currentPassword[256];
+    char          currentDirPath[4096];
+    int           currentVolIdx;
+    char          currentSnapName[256];
+    aex_t        *fs;
 
     aex_volume_desc_t   vols[16];
     size_t              vol_count;
@@ -111,12 +112,36 @@ static struct {
     size_t      row_cap;
 } g_ui;
 
+static void gui_secure_zero(void *ptr, size_t len) {
+    if (ptr && len > 0) {
+        SecureZeroMemory(ptr, len);
+    }
+}
+
 static void utf8_to_wide(const char *src, wchar_t *dst, size_t dst_cap) {
     if (!dst || dst_cap == 0) return;
     dst[0] = L'\0';
     if (!src || !src[0]) return;
     int n = MultiByteToWideChar(CP_UTF8, 0, src, -1, dst, (int)dst_cap);
-    if (n <= 0) dst[dst_cap - 1U] = L'\0';
+    if (n > 0) return;
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && dst_cap > 1U) {
+        int need = MultiByteToWideChar(CP_UTF8, 0, src, -1, NULL, 0);
+        if (need > 0) {
+            wchar_t *tmp = (wchar_t *)malloc((size_t)need * sizeof(wchar_t));
+            if (tmp) {
+                if (MultiByteToWideChar(CP_UTF8, 0, src, -1, tmp, need) > 0) {
+                    size_t copy = dst_cap - 1U;
+                    if (copy > 0 && tmp[copy - 1U] >= 0xD800U && tmp[copy - 1U] <= 0xDBFFU) {
+                        copy--;
+                    }
+                    memcpy(dst, tmp, copy * sizeof(wchar_t));
+                    dst[copy] = L'\0';
+                }
+                free(tmp);
+            }
+        }
+    }
+    dst[dst_cap - 1U] = L'\0';
 }
 
 static void wide_to_utf8(const wchar_t *src, char *dst, size_t dst_cap) {
@@ -124,7 +149,71 @@ static void wide_to_utf8(const wchar_t *src, char *dst, size_t dst_cap) {
     dst[0] = '\0';
     if (!src || !src[0]) return;
     int n = WideCharToMultiByte(CP_UTF8, 0, src, -1, dst, (int)dst_cap, NULL, NULL);
-    if (n <= 0) dst[dst_cap - 1U] = '\0';
+    if (n > 0) return;
+    if (GetLastError() == ERROR_INSUFFICIENT_BUFFER && dst_cap > 1U) {
+        int need = WideCharToMultiByte(CP_UTF8, 0, src, -1, NULL, 0, NULL, NULL);
+        if (need > 0) {
+            char *tmp = (char *)malloc((size_t)need);
+            if (tmp) {
+                if (WideCharToMultiByte(CP_UTF8, 0, src, -1, tmp, need, NULL, NULL) > 0) {
+                    size_t copy = dst_cap - 1U;
+                    while (copy > 0 && ((unsigned char)tmp[copy] & 0xC0U) == 0x80U) {
+                        copy--;
+                    }
+                    memcpy(dst, tmp, copy);
+                    dst[copy] = '\0';
+                }
+                free(tmp);
+            }
+        }
+    }
+    dst[dst_cap - 1U] = '\0';
+}
+
+/* Append a Windows CommandLineToArgvW-quoted argument to dst. Returns 1 on success. */
+static int append_win_quoted_arg(wchar_t *dst, size_t cap, size_t *pos, const wchar_t *arg) {
+    if (!dst || !pos || !arg || *pos >= cap) return 0;
+    size_t p = *pos;
+    if (p + 1U >= cap) return 0;
+    dst[p++] = L'"';
+    for (const wchar_t *s = arg; *s; ) {
+        size_t bs = 0;
+        while (*s == L'\\') {
+            bs++;
+            s++;
+        }
+        if (*s == L'\0') {
+            /* Double trailing backslashes before closing quote */
+            if (p + bs * 2U >= cap) return 0;
+            for (size_t k = 0; k < bs * 2U; k++) dst[p++] = L'\\';
+            break;
+        } else if (*s == L'"') {
+            /* Double backslashes + escape the embedded quote */
+            if (p + bs * 2U + 2U >= cap) return 0;
+            for (size_t k = 0; k < bs * 2U; k++) dst[p++] = L'\\';
+            dst[p++] = L'\\';
+            dst[p++] = L'"';
+            s++;
+        } else {
+            if (p + bs + 1U >= cap) return 0;
+            for (size_t k = 0; k < bs; k++) dst[p++] = L'\\';
+            dst[p++] = *s++;
+        }
+    }
+    if (p + 2U > cap) return 0;
+    dst[p++] = L'"';
+    dst[p] = L'\0';
+    *pos = p;
+    return 1;
+}
+
+static int append_wstr(wchar_t *dst, size_t cap, size_t *pos, const wchar_t *s) {
+    if (!dst || !pos || !s || *pos >= cap) return 0;
+    size_t len = wcslen(s);
+    if (*pos + len + 1U > cap) return 0;
+    memcpy(dst + *pos, s, (len + 1U) * sizeof(wchar_t));
+    *pos += len;
+    return 1;
 }
 
 static void sanitize_win_filename(const char *in, char *out, size_t cap) {
@@ -176,6 +265,8 @@ static void show_msgbox_utf8(HWND owner, const char *text, const char *title, UI
     MessageBoxW(owner, wtext, wtitle, flags);
 }
 
+typedef BOOL (WINAPI *PFN_SHGetPathFromIDListEx)(LPCITEMIDLIST, PWSTR, DWORD, DWORD);
+
 static int browse_for_folder(HWND owner, const wchar_t *title, char *out_path, size_t out_cap) {
     BROWSEINFOW bi;
     memset(&bi, 0, sizeof(bi));
@@ -184,9 +275,18 @@ static int browse_for_folder(HWND owner, const wchar_t *title, char *out_path, s
     bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
     PIDLIST_ABSOLUTE pidl = SHBrowseForFolderW(&bi);
     if (!pidl) return 0;
-    wchar_t wpath[MAX_PATH];
+    wchar_t wpath[4096];
     wpath[0] = L'\0';
-    BOOL ok = SHGetPathFromIDListW(pidl, wpath);
+    BOOL ok = FALSE;
+    HMODULE hShell = GetModuleHandleW(L"shell32.dll");
+    PFN_SHGetPathFromIDListEx pEx = hShell
+        ? (PFN_SHGetPathFromIDListEx)(void *)GetProcAddress(hShell, "SHGetPathFromIDListEx")
+        : NULL;
+    if (pEx) {
+        ok = pEx(pidl, wpath, (DWORD)(sizeof(wpath) / sizeof(wpath[0])), 0U);
+    } else {
+        ok = SHGetPathFromIDListW(pidl, wpath);
+    }
     CoTaskMemFree(pidl);
     if (!ok) return 0;
     wide_to_utf8(wpath, out_path, out_cap);
@@ -227,11 +327,14 @@ static LRESULT CALLBACK PwWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 wpw[0] = L'\0';
                 GetWindowTextW(st->hEdit, wpw, (int)(sizeof(wpw) / sizeof(wpw[0])));
                 wide_to_utf8(wpw, st->out_pw, sizeof(st->out_pw));
+                gui_secure_zero(wpw, sizeof(wpw));
+                SetWindowTextW(st->hEdit, L"");
                 st->accepted = 1;
                 DestroyWindow(hwnd);
                 return 0;
             }
             if (LOWORD(wp) == IDCANCEL) {
+                if (st && st->hEdit) SetWindowTextW(st->hEdit, L"");
                 DestroyWindow(hwnd);
                 return 0;
             }
@@ -277,8 +380,10 @@ static int prompt_password(HWND parent, char *out_pw, size_t cap) {
     SetForegroundWindow(parent);
     if (st.accepted) {
         snprintf(out_pw, cap, "%s", st.out_pw);
+        gui_secure_zero(st.out_pw, sizeof(st.out_pw));
         return 1;
     }
+    gui_secure_zero(st.out_pw, sizeof(st.out_pw));
     return 0;
 }
 
@@ -441,7 +546,12 @@ static DWORD WINAPI open_worker_proc(LPVOID param) {
         (void)aex_list_volumes_path(job->path, opts.password, job->vols, 16U, &job->vol_count);
         (void)aex_list_snapshots(job->new_fs, job->snaps, 64U, &job->snap_count);
     }
-    PostMessageW(g_ui.hwndMain, WM_APP_OPEN_DONE, 0, (LPARAM)job);
+    gui_secure_zero(job->password, sizeof(job->password));
+    if (InterlockedCompareExchange(&g_ui.shutting_down, 0, 0) != 0 ||
+        !PostMessageW(g_ui.hwndMain, WM_APP_OPEN_DONE, 0, (LPARAM)job)) {
+        if (job->new_fs) aex_close(job->new_fs);
+        free(job);
+    }
     return 0;
 }
 
@@ -460,6 +570,7 @@ static void start_open_target(const char *path, int vol_idx, const char *snap_na
     g_ui.hWorker = CreateThread(NULL, 0, open_worker_proc, job, 0, NULL);
     if (!g_ui.hWorker) {
         set_busy(0, "Ready");
+        gui_secure_zero(job->password, sizeof(job->password));
         free(job);
     }
 }
@@ -467,7 +578,10 @@ static void start_open_target(const char *path, int vol_idx, const char *snap_na
 static DWORD WINAPI extract_worker_proc(LPVOID param) {
     extract_job_t *job = (extract_job_t *)param;
     job->rc = aex_extract_path(job->fs, job->src, job->dst);
-    PostMessageW(g_ui.hwndMain, WM_APP_EXTRACT_DONE, 0, (LPARAM)job);
+    if (InterlockedCompareExchange(&g_ui.shutting_down, 0, 0) != 0 ||
+        !PostMessageW(g_ui.hwndMain, WM_APP_EXTRACT_DONE, 0, (LPARAM)job)) {
+        free(job);
+    }
     return 0;
 }
 
@@ -501,7 +615,10 @@ static DWORD WINAPI scan_worker_proc(LPVOID param) {
                      info.primary_label[0] ? info.primary_label : "Untitled");
         }
     }
-    PostMessageW(g_ui.hwndMain, WM_APP_SCAN_DONE, 0, (LPARAM)job);
+    if (InterlockedCompareExchange(&g_ui.shutting_down, 0, 0) != 0 ||
+        !PostMessageW(g_ui.hwndMain, WM_APP_SCAN_DONE, 0, (LPARAM)job)) {
+        free(job);
+    }
     return 0;
 }
 
@@ -586,12 +703,14 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (!job) return 0;
 
             if (job->rc == -EACCES && !job->prompted_pw) {
-                char path_copy[1024], snap_copy[256];
+                char path_copy[4096], snap_copy[256];
                 int vidx = job->vol_idx;
                 int rcombo = job->refresh_combo;
                 snprintf(path_copy, sizeof(path_copy), "%s", job->path);
                 snprintf(snap_copy, sizeof(snap_copy), "%s", job->snap_name);
+                gui_secure_zero(job->password, sizeof(job->password));
                 free(job);
+                gui_secure_zero(g_ui.currentPassword, sizeof(g_ui.currentPassword));
                 if (prompt_password(hwnd, g_ui.currentPassword, sizeof(g_ui.currentPassword))) {
                     start_open_target(path_copy, vidx, snap_copy[0] ? snap_copy : NULL, rcombo, 1);
                 } else {
@@ -601,11 +720,13 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
 
             if (job->rc != 0) {
-                char msg[1536];
+                char msg[4608];
                 snprintf(msg, sizeof(msg), "Could not open Apple filesystem on:\n%s\n\nReason: %s",
                          job->path, aex_strerror(job->rc));
                 show_msgbox_utf8(hwnd, msg, "Apple Explorer", MB_ICONWARNING | MB_OK);
                 set_status("Ready");
+                gui_secure_zero(job->password, sizeof(job->password));
+                if (job->prompted_pw) gui_secure_zero(g_ui.currentPassword, sizeof(g_ui.currentPassword));
                 free(job);
                 return 0;
             }
@@ -643,6 +764,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 SendMessageW(g_ui.hwndCombo, CB_SETCURSEL, 0, 0);
             }
 
+            gui_secure_zero(job->password, sizeof(job->password));
             free(job);
             rebuild_tree();
             return 0;
@@ -682,7 +804,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     char dev_copy[64];
                     snprintf(dev_copy, sizeof(dev_copy), "%s", job->devs[i]);
                     free(job);
-                    g_ui.currentPassword[0] = '\0';
+                    gui_secure_zero(g_ui.currentPassword, sizeof(g_ui.currentPassword));
                     start_open_target(dev_copy, -1, NULL, 1, 0);
                     opened = 1;
                     break;
@@ -717,12 +839,12 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_DROPFILES: {
             HDROP hDrop = (HDROP)wp;
             if (!g_ui.busy) {
-                wchar_t wdropped[1024];
+                wchar_t wdropped[4096];
                 wdropped[0] = L'\0';
                 if (DragQueryFileW(hDrop, 0, wdropped, (UINT)(sizeof(wdropped) / sizeof(wdropped[0])))) {
-                    char dropped[1024];
+                    char dropped[4096];
                     wide_to_utf8(wdropped, dropped, sizeof(dropped));
-                    g_ui.currentPassword[0] = '\0';
+                    gui_secure_zero(g_ui.currentPassword, sizeof(g_ui.currentPassword));
                     start_open_target(dropped, -1, NULL, 1, 0);
                 }
             }
@@ -734,7 +856,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (g_ui.busy) return 0;
             int id = LOWORD(wp);
             if (id == ID_BTN_OPEN_IMAGE) {
-                wchar_t wfile[1024];
+                wchar_t wfile[4096];
                 wfile[0] = L'\0';
                 OPENFILENAMEW ofn;
                 memset(&ofn, 0, sizeof(ofn));
@@ -745,15 +867,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 ofn.nMaxFile = (DWORD)(sizeof(wfile) / sizeof(wfile[0]));
                 ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
                 if (GetOpenFileNameW(&ofn)) {
-                    char file[1024];
+                    char file[4096];
                     wide_to_utf8(wfile, file, sizeof(file));
-                    g_ui.currentPassword[0] = '\0';
+                    gui_secure_zero(g_ui.currentPassword, sizeof(g_ui.currentPassword));
                     start_open_target(file, -1, NULL, 1, 0);
                 }
             } else if (id == ID_BTN_OPEN_BUNDLE) {
-                char dir[1024] = "";
+                char dir[4096] = "";
                 if (browse_for_folder(hwnd, L"Select a .sparsebundle or .backupbundle folder:", dir, sizeof(dir))) {
-                    g_ui.currentPassword[0] = '\0';
+                    gui_secure_zero(g_ui.currentPassword, sizeof(g_ui.currentPassword));
                     start_open_target(dir, -1, NULL, 1, 0);
                 }
             } else if (id == ID_BTN_OPEN_DISK) {
@@ -771,34 +893,52 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                 }
             } else if (id == ID_BTN_MOUNT_DRIVE && g_ui.fs && g_ui.currentTarget[0]) {
-                wchar_t wexe_dir[1024];
+                wchar_t wexe_dir[4096];
                 wexe_dir[0] = L'\0';
-                GetModuleFileNameW(NULL, wexe_dir, (DWORD)(sizeof(wexe_dir) / sizeof(wexe_dir[0])));
+                DWORD mlen = GetModuleFileNameW(NULL, wexe_dir, (DWORD)(sizeof(wexe_dir) / sizeof(wexe_dir[0])));
+                if (mlen == 0 || mlen >= (DWORD)(sizeof(wexe_dir) / sizeof(wexe_dir[0]))) {
+                    MessageBoxW(hwnd, L"Could not resolve executable path.", L"Mount Drive", MB_ICONERROR | MB_OK);
+                    return 0;
+                }
                 wchar_t *wslash = wcsrchr(wexe_dir, L'\\');
                 if (wslash) *wslash = L'\0';
-                wchar_t wcli_exe[1024];
+                wchar_t wcli_exe[4096];
                 wcli_exe[0] = L'\0';
                 size_t dir_len = wcslen(wexe_dir);
                 static const wchar_t k_cli_suffix[] = L"\\apple-explorer.exe";
                 size_t suf_len = (sizeof(k_cli_suffix) / sizeof(k_cli_suffix[0]));
-                if (dir_len + suf_len <= sizeof(wcli_exe) / sizeof(wcli_exe[0])) {
-                    memcpy(wcli_exe, wexe_dir, dir_len * sizeof(wchar_t));
-                    memcpy(wcli_exe + dir_len, k_cli_suffix, suf_len * sizeof(wchar_t));
+                if (dir_len + suf_len > sizeof(wcli_exe) / sizeof(wcli_exe[0])) {
+                    MessageBoxW(hwnd, L"Executable path is too long.", L"Mount Drive", MB_ICONERROR | MB_OK);
+                    return 0;
                 }
+                memcpy(wcli_exe, wexe_dir, dir_len * sizeof(wchar_t));
+                memcpy(wcli_exe + dir_len, k_cli_suffix, suf_len * sizeof(wchar_t));
 
-                char params[1536];
-                size_t plen = (size_t)snprintf(params, sizeof(params), "mount \"%s\" * --backend winfsp", g_ui.currentTarget);
-                if (g_ui.currentVolIdx >= 0 && plen < sizeof(params)) {
-                    plen += (size_t)snprintf(params + plen, sizeof(params) - plen, " --volume %d", g_ui.currentVolIdx);
+                wchar_t wtarget[4096], wsnap[512], wparams[8192];
+                utf8_to_wide(g_ui.currentTarget, wtarget, sizeof(wtarget) / sizeof(wtarget[0]));
+                wparams[0] = L'\0';
+                size_t wp_pos = 0;
+                int ok = append_wstr(wparams, sizeof(wparams) / sizeof(wparams[0]), &wp_pos, L"mount ")
+                      && append_win_quoted_arg(wparams, sizeof(wparams) / sizeof(wparams[0]), &wp_pos, wtarget)
+                      && append_wstr(wparams, sizeof(wparams) / sizeof(wparams[0]), &wp_pos, L" * --backend winfsp");
+                if (ok && g_ui.currentVolIdx >= 0) {
+                    wchar_t vbuf[64];
+                    _snwprintf(vbuf, sizeof(vbuf) / sizeof(vbuf[0]) - 1U, L" --volume %d", g_ui.currentVolIdx);
+                    vbuf[sizeof(vbuf) / sizeof(vbuf[0]) - 1U] = L'\0';
+                    ok = append_wstr(wparams, sizeof(wparams) / sizeof(wparams[0]), &wp_pos, vbuf);
                 }
-                if (g_ui.currentSnapName[0] && plen < sizeof(params)) {
-                    plen += (size_t)snprintf(params + plen, sizeof(params) - plen, " --snapshot \"%s\"", g_ui.currentSnapName);
+                if (ok && g_ui.currentSnapName[0]) {
+                    utf8_to_wide(g_ui.currentSnapName, wsnap, sizeof(wsnap) / sizeof(wsnap[0]));
+                    ok = append_wstr(wparams, sizeof(wparams) / sizeof(wparams[0]), &wp_pos, L" --snapshot ")
+                      && append_win_quoted_arg(wparams, sizeof(wparams) / sizeof(wparams[0]), &wp_pos, wsnap);
                 }
-                if (aex_is_writable(g_ui.fs) && plen < sizeof(params)) {
-                    (void)snprintf(params + plen, sizeof(params) - plen, " --rw");
+                if (ok && aex_is_writable(g_ui.fs)) {
+                    ok = append_wstr(wparams, sizeof(wparams) / sizeof(wparams[0]), &wp_pos, L" --rw");
                 }
-                wchar_t wparams[1536];
-                utf8_to_wide(params, wparams, sizeof(wparams) / sizeof(wparams[0]));
+                if (!ok) {
+                    MessageBoxW(hwnd, L"Mount command line is too long.", L"Mount Drive", MB_ICONERROR | MB_OK);
+                    return 0;
+                }
                 HINSTANCE sh = ShellExecuteW(hwnd, L"open", wcli_exe, wparams, wexe_dir, SW_SHOWNORMAL);
                 if ((INT_PTR)sh <= 32) {
                     MessageBoxW(hwnd,
@@ -806,7 +946,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                 L"Mount Drive", MB_ICONINFORMATION | MB_OK);
                 }
             } else if (id == ID_BTN_EXTRACT_ALL && g_ui.fs) {
-                char out_dir[1024] = "";
+                char out_dir[4096] = "";
                 if (browse_for_folder(hwnd, L"Choose destination folder to extract volume:", out_dir, sizeof(out_dir))) {
                     start_extract_job("/", out_dir, 1);
                 }
@@ -815,9 +955,9 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (sel < 0 || (size_t)sel >= g_ui.row_count) {
                     MessageBoxW(hwnd, L"Select a file or folder in the right pane first.", L"Apple Explorer", MB_ICONINFORMATION | MB_OK);
                 } else {
-                    char out_dir[1024] = "";
+                    char out_dir[4096] = "";
                     if (browse_for_folder(hwnd, L"Choose destination folder:", out_dir, sizeof(out_dir))) {
-                        char src[1400], dst[1400], safe_name[256];
+                        char src[4096], dst[4096], safe_name[256];
                         if (strcmp(g_ui.currentDirPath, "/") == 0) snprintf(src, sizeof(src), "/%s", g_ui.rows[sel].name);
                         else snprintf(src, sizeof(src), "%s/%s", g_ui.currentDirPath, g_ui.rows[sel].name);
                         sanitize_win_filename(g_ui.rows[sel].name, safe_name, sizeof(safe_name));
@@ -856,7 +996,7 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else if (nm->idFrom == ID_LIST_FILES && nm->code == NM_DBLCLK) {
                 int sel = (int)SendMessageW(g_ui.hwndList, LVM_GETNEXTITEM, (WPARAM)-1, LVNI_SELECTED);
                 if (sel >= 0 && (size_t)sel < g_ui.row_count && g_ui.rows[sel].ftype == AEX_FT_DIR) {
-                    char next_dir[1400];
+                    char next_dir[4096];
                     if (strcmp(g_ui.currentDirPath, "/") == 0) snprintf(next_dir, sizeof(next_dir), "/%s", g_ui.rows[sel].name);
                     else snprintf(next_dir, sizeof(next_dir), "%s/%s", g_ui.currentDirPath, g_ui.rows[sel].name);
                     populate_listview(next_dir);
@@ -874,9 +1014,15 @@ static LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
 
         case WM_DESTROY:
-            finish_worker_handle();
+            InterlockedExchange(&g_ui.shutting_down, 1);
+            if (g_ui.hWorker) {
+                WaitForSingleObject(g_ui.hWorker, INFINITE);
+                finish_worker_handle();
+            }
             if (g_ui.fs) { aex_close(g_ui.fs); g_ui.fs = NULL; }
+            gui_secure_zero(g_ui.currentPassword, sizeof(g_ui.currentPassword));
             free(g_ui.rows);
+            g_ui.rows = NULL;
             PostQuitMessage(0);
             return 0;
     }
@@ -913,7 +1059,7 @@ int WINAPI WinMain(HINSTANCE hInst, HINSTANCE hPrev, LPSTR lpCmdLine, int nShowC
     LPWSTR *argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     if (argv) {
         if (argc > 1 && argv[1] && argv[1][0]) {
-            char arg[1024];
+            char arg[4096];
             wide_to_utf8(argv[1], arg, sizeof(arg));
             if (arg[0]) start_open_target(arg, -1, NULL, 1, 0);
         }

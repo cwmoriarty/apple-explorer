@@ -8,6 +8,31 @@
 #include <string.h>
 #include <sys/stat.h>
 
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+typedef CRITICAL_SECTION aex_mutex_t;
+static inline void aex_mutex_init(aex_mutex_t *m)    { InitializeCriticalSection(m); }
+static inline void aex_mutex_destroy(aex_mutex_t *m) { DeleteCriticalSection(m); }
+static inline void aex_mutex_lock(aex_mutex_t *m)    { EnterCriticalSection(m); }
+static inline void aex_mutex_unlock(aex_mutex_t *m)  { LeaveCriticalSection(m); }
+#else
+#include <pthread.h>
+typedef pthread_mutex_t aex_mutex_t;
+static inline void aex_mutex_init(aex_mutex_t *m) {
+    pthread_mutexattr_t attr;
+    pthread_mutexattr_init(&attr);
+    pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE);
+    pthread_mutex_init(m, &attr);
+    pthread_mutexattr_destroy(&attr);
+}
+static inline void aex_mutex_destroy(aex_mutex_t *m) { pthread_mutex_destroy(m); }
+static inline void aex_mutex_lock(aex_mutex_t *m)    { pthread_mutex_lock(m); }
+static inline void aex_mutex_unlock(aex_mutex_t *m)  { pthread_mutex_unlock(m); }
+#endif
+
 #ifndef S_IFMT
 #define S_IFMT  0170000
 #endif
@@ -107,6 +132,7 @@ int aex_aes_init_dec(aex_aes_ctx_t *ctx, const uint8_t *key, size_t key_bytes);
 void aex_aes_encrypt_block(const aex_aes_ctx_t *ctx, const uint8_t in[16], uint8_t out[16]);
 void aex_aes_decrypt_block(const aex_aes_ctx_t *ctx, const uint8_t in[16], uint8_t out[16]);
 int aex_aes_cbc_decrypt(const uint8_t *key, size_t key_bytes, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len);
+int aex_aes_cbc_decrypt_ctx(const aex_aes_ctx_t *ctx, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len);
 int aex_aes_xts_decrypt_sector(
     const aex_aes_ctx_t *dec_k1,
     const aex_aes_ctx_t *enc_k2,
@@ -175,6 +201,7 @@ typedef struct aex_fs_ops {
 } aex_fs_ops_t;
 
 struct aex_handle {
+    aex_mutex_t         lock;
     aex_stream_t       *owned_stream;
     aex_slice_t         slice;
     aex_fs_kind_t       kind;

@@ -87,6 +87,7 @@ static NTSTATUS errno_to_ntstatus(int err) {
     case ENOTEMPTY: return STATUS_DIRECTORY_NOT_EMPTY;
     case ENOSPC:    return STATUS_DISK_FULL;
     case ENOMEM:    return STATUS_INSUFFICIENT_RESOURCES;
+    case ENAMETOOLONG: return STATUS_OBJECT_NAME_INVALID;
     case EINVAL:    return STATUS_INVALID_PARAMETER;
     default:        return STATUS_IO_DEVICE_ERROR;
     }
@@ -103,28 +104,49 @@ static int64_t win_time64_to_unix(UINT64 ft) {
     return (s > 0) ? s : 0;
 }
 
-static void wpath_to_utf8_posix(PCWSTR wpath, char *out_utf8, size_t cap) {
+static int wpath_to_utf8_posix(PCWSTR wpath, char *out_utf8, size_t cap) {
+    if (!out_utf8 || cap < 2U) return -EINVAL;
     if (!wpath || !wpath[0]) {
-        snprintf(out_utf8, cap, "/");
-        return;
+        out_utf8[0] = '/';
+        out_utf8[1] = '\0';
+        return 0;
     }
-    char raw[1024];
-    int n = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, raw, (int)sizeof(raw), NULL, NULL);
+    int need = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, NULL, 0, NULL, NULL);
+    if (need <= 0) return -EINVAL;
+    if ((size_t)need > cap) return -ENAMETOOLONG;
+
+    char stack_raw[4096];
+    char *raw = stack_raw;
+    if ((size_t)need > sizeof(stack_raw)) {
+        raw = (char *)malloc((size_t)need);
+        if (!raw) return -ENOMEM;
+    }
+    int n = WideCharToMultiByte(CP_UTF8, 0, wpath, -1, raw, need, NULL, NULL);
     if (n <= 0) {
-        snprintf(out_utf8, cap, "/");
-        return;
+        if (raw != stack_raw) free(raw);
+        return -EINVAL;
     }
     size_t p = 0;
     if (raw[0] != '/' && raw[0] != '\\') {
+        if (p + 1U >= cap) {
+            if (raw != stack_raw) free(raw);
+            return -ENAMETOOLONG;
+        }
         out_utf8[p++] = '/';
     }
-    for (int i = 0; raw[i] && p + 1U < cap; i++) {
+    for (int i = 0; raw[i]; i++) {
         char c = (raw[i] == '\\') ? '/' : raw[i];
         if (c == '/' && p > 0 && out_utf8[p - 1U] == '/') continue;
+        if (p + 1U >= cap) {
+            if (raw != stack_raw) free(raw);
+            return -ENAMETOOLONG;
+        }
         out_utf8[p++] = c;
     }
     while (p > 1U && out_utf8[p - 1U] == '/') p--;
     out_utf8[p] = '\0';
+    if (raw != stack_raw) free(raw);
+    return 0;
 }
 
 static int split_posix_parent_base(const char *path, char *pdir, size_t pcap, char *base, size_t bcap) {
@@ -288,12 +310,6 @@ typedef VOID     (*PFN_FspFileSystemStopDispatcher)(FSP_FILE_SYSTEM *);
 typedef BOOLEAN  (*PFN_FspFileSystemAddDirInfo)(FSP_FSCTL_DIR_INFO *, PVOID, ULONG, PULONG);
 
 typedef struct {
-    uint64_t ino;
-    int      is_dir;
-    char     posix_path[1024];
-} fsp_ctx_node_t;
-
-typedef struct {
     WCHAR               wname[256];
     FSP_FSCTL_FILE_INFO finfo;
 } fsp_dir_row_t;
@@ -304,12 +320,22 @@ typedef struct {
     size_t         cap;
 } fsp_dir_vec_t;
 
+typedef struct {
+    uint64_t      ino;
+    int           is_dir;
+    char          posix_path[4096];
+    fsp_dir_vec_t dir_cache;
+    uint64_t      dir_cache_gen;
+    int           dir_cache_valid;
+} fsp_ctx_node_t;
+
 static struct {
     aex_t                       *fs;
     CRITICAL_SECTION             lock;
     PSECURITY_DESCRIPTOR         default_sd;
     ULONG                        default_sd_len;
     PFN_FspFileSystemAddDirInfo  AddDirInfo;
+    uint64_t                     dir_gen;
     volatile LONG                stop_requested;
 } g_fsp;
 
@@ -354,8 +380,30 @@ static NTSTATUS fsp_cb_get_volume_info(FSP_FILE_SYSTEM *fs_obj, FSP_FSCTL_VOLUME
     vinfo->TotalSize = tot;
     vinfo->FreeSize = (aex_is_writable(g_fsp.fs) && tot >= used) ? (tot - used) : 0ULL;
     const char *vname = aex_volume_name(g_fsp.fs);
-    int wchars = MultiByteToWideChar(CP_UTF8, 0, vname, -1, vinfo->VolumeLabel, 32);
-    vinfo->VolumeLabelLength = (wchars > 1) ? (UINT16)((wchars - 1) * sizeof(WCHAR)) : 0U;
+    if (vname && vname[0]) {
+        WCHAR tmp_lbl[128];
+        int wchars = MultiByteToWideChar(CP_UTF8, 0, vname, -1, tmp_lbl, (int)(sizeof(tmp_lbl) / sizeof(tmp_lbl[0])));
+        if (wchars <= 0) {
+            /* Very long volume label: convert the leading UTF-8 bytes directly */
+            size_t vlen = strlen(vname);
+            if (vlen > 96U) vlen = 96U;
+            while (vlen > 0 && ((unsigned char)vname[vlen] & 0xC0U) == 0x80U) vlen--;
+            wchars = MultiByteToWideChar(CP_UTF8, 0, vname, (int)vlen, tmp_lbl, (int)(sizeof(tmp_lbl) / sizeof(tmp_lbl[0])));
+            if (wchars > 0) wchars++; /* match NUL-inclusive count */
+        }
+        if (wchars > 1) {
+            size_t ncopy = (size_t)(wchars - 1);
+            if (ncopy > 32U) {
+                ncopy = 32U;
+                /* Do not split a UTF-16 surrogate pair at index 31 */
+                if (tmp_lbl[ncopy - 1U] >= 0xD800U && tmp_lbl[ncopy - 1U] <= 0xDBFFU) {
+                    ncopy--;
+                }
+            }
+            memcpy(vinfo->VolumeLabel, tmp_lbl, ncopy * sizeof(WCHAR));
+            vinfo->VolumeLabelLength = (UINT16)(ncopy * sizeof(WCHAR));
+        }
+    }
     LeaveCriticalSection(&g_fsp.lock);
     return STATUS_SUCCESS;
 }
@@ -368,8 +416,9 @@ static NTSTATUS fsp_cb_get_security_by_name(
     SIZE_T *psd_size
 ) {
     (void)fs_obj;
-    char path[1024];
-    wpath_to_utf8_posix(file_name, path, sizeof(path));
+    char path[4096];
+    int prc = wpath_to_utf8_posix(file_name, path, sizeof(path));
+    if (prc != 0) return errno_to_ntstatus(prc);
 
     EnterCriticalSection(&g_fsp.lock);
     uint64_t ino = 0;
@@ -395,8 +444,9 @@ static NTSTATUS fsp_cb_open(
     FSP_FSCTL_FILE_INFO *finfo
 ) {
     (void)fs_obj; (void)granted_access;
-    char path[1024];
-    wpath_to_utf8_posix(file_name, path, sizeof(path));
+    char path[4096];
+    int prc = wpath_to_utf8_posix(file_name, path, sizeof(path));
+    if (prc != 0) return errno_to_ntstatus(prc);
 
     EnterCriticalSection(&g_fsp.lock);
     uint64_t ino = 0;
@@ -434,8 +484,9 @@ static NTSTATUS fsp_cb_create(
     (void)fs_obj; (void)granted_access; (void)file_attrs; (void)sd; (void)alloc_size;
     if (!aex_is_writable(g_fsp.fs)) return STATUS_MEDIA_WRITE_PROTECTED;
 
-    char path[1024], pdir[1024], base[256];
-    wpath_to_utf8_posix(file_name, path, sizeof(path));
+    char path[4096], pdir[4096], base[768];
+    int prc = wpath_to_utf8_posix(file_name, path, sizeof(path));
+    if (prc != 0) return errno_to_ntstatus(prc);
     if (split_posix_parent_base(path, pdir, sizeof(pdir), base, sizeof(base)) != 0) {
         return STATUS_OBJECT_NAME_INVALID;
     }
@@ -451,7 +502,10 @@ static NTSTATUS fsp_cb_create(
             ? aex_mkdir(g_fsp.fs, dir_ino, base, 0755U, &new_ino)
             : aex_create(g_fsp.fs, dir_ino, base, 0644U, &new_ino);
     }
-    if (rc == 0) rc = aex_getattr(g_fsp.fs, new_ino, &attr);
+    if (rc == 0) {
+        g_fsp.dir_gen++;
+        rc = aex_getattr(g_fsp.fs, new_ino, &attr);
+    }
     LeaveCriticalSection(&g_fsp.lock);
     if (rc != 0) return errno_to_ntstatus(rc);
 
@@ -494,26 +548,32 @@ static VOID fsp_cb_cleanup(FSP_FILE_SYSTEM *fs_obj, PVOID file_ctx, PWSTR file_n
     (void)fs_obj;
     if ((flags & 0x01UL) != 0 && aex_is_writable(g_fsp.fs)) { /* FspCleanupDelete */
         fsp_ctx_node_t *node = (fsp_ctx_node_t *)file_ctx;
-        char path[1024], pdir[1024], base[256];
-        if (file_name && file_name[0]) wpath_to_utf8_posix(file_name, path, sizeof(path));
-        else if (node) snprintf(path, sizeof(path), "%s", node->posix_path);
-        else return;
+        char path[4096], pdir[4096], base[768];
+        int prc = -EINVAL;
+        EnterCriticalSection(&g_fsp.lock);
+        if (file_name && file_name[0]) prc = wpath_to_utf8_posix(file_name, path, sizeof(path));
+        else if (node) { snprintf(path, sizeof(path), "%s", node->posix_path); prc = 0; }
 
-        if (split_posix_parent_base(path, pdir, sizeof(pdir), base, sizeof(base)) == 0) {
-            EnterCriticalSection(&g_fsp.lock);
+        if (prc == 0 && split_posix_parent_base(path, pdir, sizeof(pdir), base, sizeof(base)) == 0) {
             uint64_t dir_ino = 0;
             if (aex_lookup_path(g_fsp.fs, pdir, &dir_ino) == 0) {
-                if (node && node->is_dir) (void)aex_rmdir(g_fsp.fs, dir_ino, base);
-                else (void)aex_unlink(g_fsp.fs, dir_ino, base);
+                int drc = (node && node->is_dir)
+                    ? aex_rmdir(g_fsp.fs, dir_ino, base)
+                    : aex_unlink(g_fsp.fs, dir_ino, base);
+                if (drc == 0) g_fsp.dir_gen++;
             }
-            LeaveCriticalSection(&g_fsp.lock);
         }
+        LeaveCriticalSection(&g_fsp.lock);
     }
 }
 
 static VOID fsp_cb_close(FSP_FILE_SYSTEM *fs_obj, PVOID file_ctx) {
     (void)fs_obj;
-    free(file_ctx);
+    fsp_ctx_node_t *node = (fsp_ctx_node_t *)file_ctx;
+    if (node) {
+        free(node->dir_cache.rows);
+        free(node);
+    }
 }
 
 static NTSTATUS fsp_cb_read(
@@ -697,9 +757,11 @@ static NTSTATUS fsp_cb_rename(
     (void)fs_obj;
     if (!aex_is_writable(g_fsp.fs)) return STATUS_MEDIA_WRITE_PROTECTED;
 
-    char opath[1024], npath[1024], opdir[1024], obase[256], npdir[1024], nbase[256];
-    wpath_to_utf8_posix(file_name, opath, sizeof(opath));
-    wpath_to_utf8_posix(new_file_name, npath, sizeof(npath));
+    char opath[4096], npath[4096], opdir[4096], obase[768], npdir[4096], nbase[768];
+    int orc = wpath_to_utf8_posix(file_name, opath, sizeof(opath));
+    int nrc = wpath_to_utf8_posix(new_file_name, npath, sizeof(npath));
+    if (orc != 0) return errno_to_ntstatus(orc);
+    if (nrc != 0) return errno_to_ntstatus(nrc);
     if (split_posix_parent_base(opath, opdir, sizeof(opdir), obase, sizeof(obase)) != 0 ||
         split_posix_parent_base(npath, npdir, sizeof(npdir), nbase, sizeof(nbase)) != 0) {
         return STATUS_OBJECT_NAME_INVALID;
@@ -714,9 +776,12 @@ static NTSTATUS fsp_cb_rename(
         return STATUS_OBJECT_NAME_COLLISION;
     }
     if (rc == 0) rc = aex_rename(g_fsp.fs, odir, obase, ndir, nbase);
-    if (rc == 0 && file_ctx) {
-        fsp_ctx_node_t *node = (fsp_ctx_node_t *)file_ctx;
-        snprintf(node->posix_path, sizeof(node->posix_path), "%s", npath);
+    if (rc == 0) {
+        g_fsp.dir_gen++;
+        if (file_ctx) {
+            fsp_ctx_node_t *node = (fsp_ctx_node_t *)file_ctx;
+            snprintf(node->posix_path, sizeof(node->posix_path), "%s", npath);
+        }
     }
     LeaveCriticalSection(&g_fsp.lock);
     return errno_to_ntstatus(rc);
@@ -760,10 +825,16 @@ static int fsp_collect_dir_cb(void *ctx, const char *name, uint64_t ino, aex_fty
     return 0;
 }
 
+static int cmp_fsp_names(const WCHAR *a, const WCHAR *b) {
+    int c = _wcsicmp(a, b);
+    if (c != 0) return c;
+    return wcscmp(a, b);
+}
+
 static int cmp_fsp_rows(const void *a, const void *b) {
     const fsp_dir_row_t *ra = (const fsp_dir_row_t *)a;
     const fsp_dir_row_t *rb = (const fsp_dir_row_t *)b;
-    return _wcsicmp(ra->wname, rb->wname);
+    return cmp_fsp_names(ra->wname, rb->wname);
 }
 
 static NTSTATUS fsp_cb_read_directory(
@@ -779,27 +850,48 @@ static NTSTATUS fsp_cb_read_directory(
     fsp_ctx_node_t *node = (fsp_ctx_node_t *)file_ctx;
     if (!node || !node->is_dir) return STATUS_NOT_A_DIRECTORY;
 
-    fsp_dir_vec_t vec = { NULL, 0, 0 };
     EnterCriticalSection(&g_fsp.lock);
-    aex_attr_t self_attr;
-    if (aex_getattr(g_fsp.fs, node->ino, &self_attr) == 0) {
-        fsp_vec_push(&vec, L".", &self_attr);
-        fsp_vec_push(&vec, L"..", &self_attr);
+    /* Refresh cached snapshot on fresh enumeration (no marker) or after directory mutation */
+    if (!node->dir_cache_valid || node->dir_cache_gen != g_fsp.dir_gen || !marker || !marker[0]) {
+        node->dir_cache.count = 0;
+        aex_attr_t self_attr;
+        if (aex_getattr(g_fsp.fs, node->ino, &self_attr) == 0) {
+            fsp_vec_push(&node->dir_cache, L".", &self_attr);
+            fsp_vec_push(&node->dir_cache, L"..", &self_attr);
+        }
+        (void)aex_readdir(g_fsp.fs, node->ino, fsp_collect_dir_cb, &node->dir_cache);
+        size_t sort_off = (node->dir_cache.count >= 2U &&
+                           wcscmp(node->dir_cache.rows[0].wname, L".") == 0 &&
+                           wcscmp(node->dir_cache.rows[1].wname, L"..") == 0) ? 2U : 0U;
+        if (node->dir_cache.count > sort_off + 1U) {
+            qsort(node->dir_cache.rows + sort_off,
+                  node->dir_cache.count - sort_off,
+                  sizeof(fsp_dir_row_t), cmp_fsp_rows);
+        }
+        node->dir_cache_gen = g_fsp.dir_gen;
+        node->dir_cache_valid = 1;
     }
-    (void)aex_readdir(g_fsp.fs, node->ino, fsp_collect_dir_cb, &vec);
-    LeaveCriticalSection(&g_fsp.lock);
 
-    if (vec.count > 2U) {
-        qsort(vec.rows + 2U, vec.count - 2U, sizeof(fsp_dir_row_t), cmp_fsp_rows);
-    }
-
+    const fsp_dir_vec_t *vec = &node->dir_cache;
+    size_t sort_off = (vec->count >= 2U &&
+                       wcscmp(vec->rows[0].wname, L".") == 0 &&
+                       wcscmp(vec->rows[1].wname, L"..") == 0) ? 2U : 0U;
     size_t start_idx = 0;
     if (marker && marker[0]) {
-        for (size_t i = 0; i < vec.count; i++) {
-            if (_wcsicmp(vec.rows[i].wname, marker) == 0) {
-                start_idx = i + 1U;
-                break;
+        if (sort_off == 2U && wcscmp(marker, L".") == 0) {
+            start_idx = 1U;
+        } else if (sort_off == 2U && wcscmp(marker, L"..") == 0) {
+            start_idx = 2U;
+        } else {
+            /* Binary search for first entry strictly greater than marker so deleted or
+             * case-colliding markers always advance forward and never loop. */
+            size_t lo = sort_off, hi = vec->count;
+            while (lo < hi) {
+                size_t mid = lo + (hi - lo) / 2U;
+                if (cmp_fsp_names(vec->rows[mid].wname, marker) <= 0) lo = mid + 1U;
+                else hi = mid;
             }
+            start_idx = lo;
         }
     }
 
@@ -810,12 +902,12 @@ static NTSTATUS fsp_cb_read_directory(
     } di_buf;
 
     int all_emitted = 1;
-    for (size_t i = start_idx; i < vec.count; i++) {
-        size_t nlen_bytes = wcslen(vec.rows[i].wname) * sizeof(WCHAR);
+    for (size_t i = start_idx; i < vec->count; i++) {
+        size_t nlen_bytes = wcslen(vec->rows[i].wname) * sizeof(WCHAR);
         memset(&di_buf, 0, sizeof(FSP_FSCTL_DIR_INFO));
         di_buf.d.Size = (UINT16)(sizeof(FSP_FSCTL_DIR_INFO) + nlen_bytes);
-        di_buf.d.FileInfo = vec.rows[i].finfo;
-        memcpy(di_buf.d.FileNameBuf, vec.rows[i].wname, nlen_bytes);
+        di_buf.d.FileInfo = vec->rows[i].finfo;
+        memcpy(di_buf.d.FileNameBuf, vec->rows[i].wname, nlen_bytes);
         if (!g_fsp.AddDirInfo(&di_buf.d, buffer, length, pbytes_transferred)) {
             all_emitted = 0;
             break;
@@ -825,7 +917,7 @@ static NTSTATUS fsp_cb_read_directory(
     if (all_emitted) {
         g_fsp.AddDirInfo(NULL, buffer, length, pbytes_transferred);
     }
-    free(vec.rows);
+    LeaveCriticalSection(&g_fsp.lock);
     return STATUS_SUCCESS;
 }
 
@@ -1073,6 +1165,7 @@ typedef struct {
 typedef struct proj_enum_session {
     GUID                       id;
     int                        populated;
+    int                        refcnt;
     size_t                     cursor;
     size_t                     count;
     size_t                     cap;
@@ -1140,6 +1233,7 @@ static HRESULT CALLBACK prj_start_enum(const PRJ_CALLBACK_DATA *cbData, const GU
     proj_enum_session_t *s = (proj_enum_session_t *)calloc(1, sizeof(proj_enum_session_t));
     if (!s) { LeaveCriticalSection(&g_prj.lock); return E_OUTOFMEMORY; }
     s->id = *enumId;
+    s->refcnt = 1;
     s->next = g_prj.sessions;
     g_prj.sessions = s;
     LeaveCriticalSection(&g_prj.lock);
@@ -1148,19 +1242,25 @@ static HRESULT CALLBACK prj_start_enum(const PRJ_CALLBACK_DATA *cbData, const GU
 
 static HRESULT CALLBACK prj_end_enum(const PRJ_CALLBACK_DATA *cbData, const GUID *enumId) {
     (void)cbData;
+    proj_enum_session_t *to_free = NULL;
     EnterCriticalSection(&g_prj.lock);
     proj_enum_session_t **pp = &g_prj.sessions;
     while (*pp) {
         if (IsEqualGUID(&(*pp)->id, enumId)) {
             proj_enum_session_t *victim = *pp;
             *pp = victim->next;
-            free(victim->entries);
-            free(victim);
+            victim->next = NULL;
+            victim->refcnt--;
+            if (victim->refcnt <= 0) to_free = victim;
             break;
         }
         pp = &(*pp)->next;
     }
     LeaveCriticalSection(&g_prj.lock);
+    if (to_free) {
+        free(to_free->entries);
+        free(to_free);
+    }
     return S_OK;
 }
 
@@ -1174,15 +1274,17 @@ static HRESULT CALLBACK prj_get_enum(
     proj_enum_session_t *s = g_prj.sessions;
     while (s && !IsEqualGUID(&s->id, enumId)) s = s->next;
     if (!s) { LeaveCriticalSection(&g_prj.lock); return E_INVALIDARG; }
+    s->refcnt++;
 
     if (!s->populated) {
-        char path_utf8[1024];
-        wpath_to_utf8_posix(cbData->FilePathName, path_utf8, sizeof(path_utf8));
-        uint64_t dir_ino = 0;
-        if (aex_lookup_path(g_prj.fs, path_utf8, &dir_ino) == 0) {
-            (void)aex_readdir(g_prj.fs, dir_ino, collect_enum_cb, s);
-            if (s->count > 1U && g_prj.FileNameCompare) {
-                qsort(s->entries, s->count, sizeof(proj_entry_t), cmp_proj_entries);
+        char path_utf8[4096];
+        if (wpath_to_utf8_posix(cbData->FilePathName, path_utf8, sizeof(path_utf8)) == 0) {
+            uint64_t dir_ino = 0;
+            if (aex_lookup_path(g_prj.fs, path_utf8, &dir_ino) == 0) {
+                (void)aex_readdir(g_prj.fs, dir_ino, collect_enum_cb, s);
+                if (s->count > 1U && g_prj.FileNameCompare) {
+                    qsort(s->entries, s->count, sizeof(proj_entry_t), cmp_proj_entries);
+                }
             }
         }
         s->populated = 1;
@@ -1190,11 +1292,15 @@ static HRESULT CALLBACK prj_get_enum(
     } else if ((cbData->Flags & PRJ_CB_DATA_FLAG_ENUM_RESTART_SCAN) != 0U) {
         s->cursor = 0;
     }
+    size_t cur = s->cursor;
+    size_t total = s->count;
+    LeaveCriticalSection(&g_prj.lock);
 
-    while (s->cursor < s->count) {
-        proj_entry_t *e = &s->entries[s->cursor];
+    /* Never hold g_prj.lock while calling back into ProjectedFSLib.dll */
+    while (cur < total) {
+        proj_entry_t *e = &s->entries[cur];
         if (searchExpr && searchExpr[0] && g_prj.FileNameMatch && !g_prj.FileNameMatch(e->wname, searchExpr)) {
-            s->cursor++;
+            cur++;
             continue;
         }
         PRJ_FILE_BASIC_INFO bi;
@@ -1203,56 +1309,81 @@ static HRESULT CALLBACK prj_get_enum(
         if (hr == HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER)) {
             break;
         }
-        s->cursor++;
+        cur++;
     }
+
+    proj_enum_session_t *to_free = NULL;
+    EnterCriticalSection(&g_prj.lock);
+    s->cursor = cur;
+    s->refcnt--;
+    if (s->refcnt <= 0) to_free = s;
     LeaveCriticalSection(&g_prj.lock);
+    if (to_free) {
+        free(to_free->entries);
+        free(to_free);
+    }
     return S_OK;
 }
 
 static HRESULT CALLBACK prj_get_placeholder(const PRJ_CALLBACK_DATA *cbData) {
+    char path_utf8[4096];
+    int prc = wpath_to_utf8_posix(cbData->FilePathName, path_utf8, sizeof(path_utf8));
+    if (prc != 0) {
+        return (prc == -ENAMETOOLONG)
+            ? HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE)
+            : HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
+    }
+
     EnterCriticalSection(&g_prj.lock);
-    char path_utf8[1024];
-    wpath_to_utf8_posix(cbData->FilePathName, path_utf8, sizeof(path_utf8));
     uint64_t ino = 0;
     aex_attr_t attr;
-    if (aex_lookup_path(g_prj.fs, path_utf8, &ino) != 0 || aex_getattr(g_prj.fs, ino, &attr) != 0) {
-        LeaveCriticalSection(&g_prj.lock);
+    int ok = (aex_lookup_path(g_prj.fs, path_utf8, &ino) == 0 && aex_getattr(g_prj.fs, ino, &attr) == 0);
+    LeaveCriticalSection(&g_prj.lock);
+    if (!ok) {
         return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
     }
+
     PRJ_PLACEHOLDER_INFO pi;
     memset(&pi, 0, sizeof(pi));
     attr_to_basic_info(&attr, &pi.FileBasicInfo);
-    HRESULT hr = g_prj.WritePlaceholderInfo(cbData->NamespaceVirtualizationContext, cbData->FilePathName, &pi, sizeof(pi));
-    LeaveCriticalSection(&g_prj.lock);
-    return hr;
+    return g_prj.WritePlaceholderInfo(cbData->NamespaceVirtualizationContext, cbData->FilePathName, &pi, sizeof(pi));
 }
 
 static HRESULT CALLBACK prj_get_file_data(const PRJ_CALLBACK_DATA *cbData, UINT64 byteOffset, UINT32 length) {
-    EnterCriticalSection(&g_prj.lock);
-    char path_utf8[1024];
-    wpath_to_utf8_posix(cbData->FilePathName, path_utf8, sizeof(path_utf8));
-    uint64_t ino = 0;
-    if (aex_lookup_path(g_prj.fs, path_utf8, &ino) != 0) {
-        LeaveCriticalSection(&g_prj.lock);
-        return HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    char path_utf8[4096];
+    int prc = wpath_to_utf8_posix(cbData->FilePathName, path_utf8, sizeof(path_utf8));
+    if (prc != 0) {
+        return (prc == -ENAMETOOLONG)
+            ? HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE)
+            : HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
     }
     if (!g_prj.AllocateAlignedBuffer || !g_prj.FreeAlignedBuffer) {
-        LeaveCriticalSection(&g_prj.lock);
         return E_NOTIMPL;
     }
+
+    /* Allocate and write ProjFS buffers outside g_prj.lock */
     void *abuf = g_prj.AllocateAlignedBuffer(cbData->NamespaceVirtualizationContext, length);
     if (!abuf) {
-        LeaveCriticalSection(&g_prj.lock);
         return E_OUTOFMEMORY;
     }
     memset(abuf, 0, length);
+
+    EnterCriticalSection(&g_prj.lock);
+    uint64_t ino = 0;
+    int lrc = aex_lookup_path(g_prj.fs, path_utf8, &ino);
     size_t got = 0;
-    int rc = aex_read(g_prj.fs, ino, byteOffset, length, abuf, &got);
-    HRESULT hr = (rc == 0)
-        ? g_prj.WriteFileData(cbData->NamespaceVirtualizationContext, &cbData->DataStreamId, abuf, byteOffset, length)
-        : HRESULT_FROM_WIN32(ERROR_IO_DEVICE);
-    g_prj.FreeAlignedBuffer(abuf);
+    int rc = (lrc == 0) ? aex_read(g_prj.fs, ino, byteOffset, length, abuf, &got) : lrc;
     LeaveCriticalSection(&g_prj.lock);
+
+    HRESULT hr;
+    if (lrc != 0) {
+        hr = HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND);
+    } else if (rc != 0) {
+        hr = HRESULT_FROM_WIN32(ERROR_IO_DEVICE);
+    } else {
+        hr = g_prj.WriteFileData(cbData->NamespaceVirtualizationContext, &cbData->DataStreamId, abuf, byteOffset, length);
+    }
+    g_prj.FreeAlignedBuffer(abuf);
     return hr;
 }
 
@@ -1314,8 +1445,11 @@ int aex_win_mount(aex_t *fs, const char *mountpoint, const char *backend) {
         return -1;
     }
 
-    WCHAR wroot[MAX_PATH];
-    MultiByteToWideChar(CP_UTF8, 0, mountpoint, -1, wroot, MAX_PATH);
+    WCHAR wroot[4096];
+    if (MultiByteToWideChar(CP_UTF8, 0, mountpoint, -1, wroot, (int)(sizeof(wroot) / sizeof(wroot[0]))) <= 0) {
+        FreeLibrary(hprj);
+        return -1;
+    }
     CreateDirectoryW(wroot, NULL);
 
     GUID instId;
@@ -1355,6 +1489,12 @@ int aex_win_mount(aex_t *fs, const char *mountpoint, const char *backend) {
     }
 
     StopVirt(ctx);
+    while (g_prj.sessions) {
+        proj_enum_session_t *s = g_prj.sessions;
+        g_prj.sessions = s->next;
+        free(s->entries);
+        free(s);
+    }
     DeleteCriticalSection(&g_prj.lock);
     FreeLibrary(hprj);
     printf("Stopped virtualization at %s.\n", mountpoint);

@@ -27,6 +27,79 @@ static void put_le16(uint8_t *p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_
 static void put_le32(uint8_t *p, uint32_t v) { p[0]=(uint8_t)v; p[1]=(uint8_t)(v>>8); p[2]=(uint8_t)(v>>16); p[3]=(uint8_t)(v>>24); }
 static void put_le64(uint8_t *p, uint64_t v) { put_le32(p, (uint32_t)v); put_le32(p + 4, (uint32_t)(v >> 32)); }
 
+/* Test-only AES-XTS encrypt, AES-CBC encrypt, and RFC 3394 AES Key Wrap helpers */
+static void test_aes_xts_encrypt_blocks(
+    const uint8_t *k1, size_t k1_bytes,
+    const uint8_t *k2, size_t k2_bytes,
+    uint64_t start_blk, uint32_t bsz,
+    uint8_t *buf, size_t num_blocks
+) {
+    aex_aes_ctx_t ek1, ek2;
+    assert(aex_aes_init_enc(&ek1, k1, k1_bytes) == 0);
+    assert(aex_aes_init_enc(&ek2, k2, k2_bytes) == 0);
+    uint32_t spb = bsz / 512U;
+    for (size_t b = 0; b < num_blocks; b++) {
+        uint64_t base_tweak = (start_blk + (uint64_t)b) * (uint64_t)spb;
+        for (uint32_t s = 0; s < spb; s++) {
+            uint8_t tweak[16];
+            memset(tweak, 0, sizeof(tweak));
+            put_le64(tweak, base_tweak + s);
+            aex_aes_encrypt_block(&ek2, tweak, tweak);
+            uint8_t *sec = buf + b * bsz + s * 512U;
+            for (size_t off = 0; off < 512U; off += 16U) {
+                uint8_t tmp[16];
+                for (size_t i = 0; i < 16U; i++) tmp[i] = sec[off + i] ^ tweak[i];
+                aex_aes_encrypt_block(&ek1, tmp, tmp);
+                for (size_t i = 0; i < 16U; i++) sec[off + i] = tmp[i] ^ tweak[i];
+                uint8_t carry = (tweak[15] & 0x80U) ? 0x87U : 0U;
+                for (int i = 15; i > 0; i--) tweak[i] = (uint8_t)((tweak[i] << 1) | (tweak[i - 1] >> 7));
+                tweak[0] = (uint8_t)((tweak[0] << 1) ^ carry);
+            }
+        }
+    }
+}
+
+static void test_aes_cbc_encrypt(const uint8_t *key, size_t klen, const uint8_t iv[16], const uint8_t *in, uint8_t *out, size_t len) {
+    aex_aes_ctx_t ctx;
+    assert(aex_aes_init_enc(&ctx, key, klen) == 0);
+    uint8_t prev[16];
+    memcpy(prev, iv, 16U);
+    for (size_t off = 0; off < len; off += 16U) {
+        uint8_t blk[16];
+        for (size_t i = 0; i < 16U; i++) blk[i] = in[off + i] ^ prev[i];
+        aex_aes_encrypt_block(&ctx, blk, out + off);
+        memcpy(prev, out + off, 16U);
+    }
+}
+
+static void test_aes_key_wrap(const uint8_t *kek, size_t kek_bytes, const uint8_t *plain, size_t plain_len, uint8_t *out_wrapped) {
+    assert(plain_len >= 16U && (plain_len % 8U) == 0);
+    size_t n = plain_len / 8U;
+    aex_aes_ctx_t ctx;
+    assert(aex_aes_init_enc(&ctx, kek, kek_bytes) == 0);
+    uint8_t a[8] = { 0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6,0xA6 };
+    uint8_t r[128];
+    assert(plain_len <= sizeof(r));
+    memcpy(r, plain, plain_len);
+    for (size_t j = 0; j < 6U; j++) {
+        for (size_t i = 0; i < n; i++) {
+            uint8_t b[16];
+            memcpy(b, a, 8U);
+            memcpy(b + 8U, r + i * 8U, 8U);
+            aex_aes_encrypt_block(&ctx, b, b);
+            uint64_t t = (uint64_t)(n * j + (i + 1U));
+            for (int k = 7; k >= 0; k--) {
+                b[k] ^= (uint8_t)(t & 0xFFU);
+                t >>= 8;
+            }
+            memcpy(a, b, 8U);
+            memcpy(r + i * 8U, b + 8U, 8U);
+        }
+    }
+    memcpy(out_wrapped, a, 8U);
+    memcpy(out_wrapped + 8U, r, plain_len);
+}
+
 /* Build a minimal valid Classic HFS ('BD') image in memory */
 static void build_classic_hfs_image(uint8_t *img, size_t img_len) {
     memset(img, 0, img_len);
@@ -1235,6 +1308,1235 @@ int main(void) {
         }
     }
 #endif
+
+    /* 7. LZVN Full Opcode Table (0xA6..0xBF Medium-D, 0xC0..0xCF Small-D, UDEF) & LZFSE bvx$ End Marker */
+    {
+        /* 7a. Test Small-D L=3 opcodes including 0xC0 and 0xC8 (D=256+d), plus NOPs and EOS */
+        uint8_t base_lit[300];
+        for (size_t i = 0; i < sizeof(base_lit); i++) base_lit[i] = (uint8_t)('A' + (i % 26U));
+
+        uint8_t lz[640];
+        size_t lp = 0;
+        /* Long literal: 0xE0, (len-16) = 250 -> 266 bytes, then 0xE4 -> 4 bytes = 270 bytes */
+        lz[lp++] = 0xE0U;
+        lz[lp++] = 250U;
+        memcpy(lz + lp, base_lit, 266U); lp += 266U;
+        lz[lp++] = 0xE4U;
+        memcpy(lz + lp, base_lit + 266U, 4U); lp += 4U;
+        /* NOPs: 0x0E and 0x16 */
+        lz[lp++] = 0x0EU;
+        lz[lp++] = 0x16U;
+        /* Opcode 0xC8: Small-D with L=3, M=3, D_hi=1 (bits 2:0=0? No: 0xC8 = 1100_1000:
+         * L=(op>>6)&3=3, M=((op>>3)&7)+3 = 1+3=4, D=((op&7)<<8)|b1 = 0<<8 | 10 = 10; wait:
+         * 0xC9 = L=3, M=4, D=(1<<8)|4 = 260! Let's test BOTH 0xC8 (D=10, M=4) and 0xC9 (D=260, M=4)! */
+        lz[lp++] = 0xC8U; lz[lp++] = 10U;
+        lz[lp++] = 'x'; lz[lp++] = 'y'; lz[lp++] = 'z';
+        lz[lp++] = 0xC9U; lz[lp++] = 4U;
+        lz[lp++] = '1'; lz[lp++] = '2'; lz[lp++] = '3';
+        /* EOS */
+        lz[lp++] = 0x06U;
+
+        uint8_t out[512];
+        size_t got = 0;
+        assert(aex_lzvn_decompress(lz, lp, out, sizeof(out), &got) == 0);
+        assert(got == 270U + 3U + 4U + 3U + 4U);
+        assert(memcmp(out, base_lit, 270U) == 0);
+        assert(memcmp(out + 270U, "xyz", 3U) == 0);
+        assert(memcmp(out + 273U, out + 273U - 10U, 4U) == 0);
+        assert(memcmp(out + 277U, "123", 3U) == 0);
+        assert(memcmp(out + 280U, out + 280U - 260U, 4U) == 0);
+
+        /* 7b. Test ALL 8 Medium-D opcodes that were formerly hijacked: 0xA6, 0xA7, 0xAE, 0xAF, 0xB6, 0xB7, 0xBE, 0xBF */
+        static const uint8_t med_ops[8] = { 0xA6U, 0xA7U, 0xAEU, 0xAFU, 0xB6U, 0xB7U, 0xBEU, 0xBFU };
+        uint8_t expected_med[1024];
+        size_t exp_pos = 0;
+        lp = 0;
+        /* Seed 32 literal bytes via 0xE0 */
+        lz[lp++] = 0xE0U;
+        lz[lp++] = 16U; /* 32 bytes */
+        for (size_t i = 0; i < 32U; i++) {
+            uint8_t c = (uint8_t)(0x41U + (i % 26U));
+            lz[lp++] = c;
+            expected_med[exp_pos++] = c;
+        }
+        for (size_t i = 0; i < 8U; i++) {
+            uint8_t op = med_ops[i];
+            size_t L = (op >> 3) & 3U;
+            uint8_t b1 = (uint8_t)((12U << 2) | (i & 3U)); /* D = 12, M_lo = i&3 */
+            uint8_t b2 = 0U;
+            size_t M = ((((size_t)(op & 7U) << 2) | (size_t)(b1 & 3U)) + 3U);
+            size_t D = (size_t)(b1 >> 2) | ((size_t)b2 << 6);
+            lz[lp++] = op;
+            lz[lp++] = b1;
+            lz[lp++] = b2;
+            for (size_t k = 0; k < L; k++) {
+                uint8_t c = (uint8_t)('0' + ((i + k) % 10U));
+                lz[lp++] = c;
+                expected_med[exp_pos++] = c;
+            }
+            for (size_t k = 0; k < M; k++) {
+                expected_med[exp_pos] = expected_med[exp_pos - D];
+                exp_pos++;
+            }
+        }
+        lz[lp++] = 0x06U; /* EOS */
+
+        uint8_t med_out[1024];
+        assert(aex_lzvn_decompress(lz, lp, med_out, sizeof(med_out), &got) == 0);
+        assert(got == exp_pos);
+        assert(memcmp(med_out, expected_med, exp_pos) == 0);
+
+        /* 7c. Undefined LZVN opcodes must fail cleanly */
+        static const uint8_t udef_ops[6] = { 0x1EU, 0x26U, 0x70U, 0x7FU, 0xD0U, 0xDFU };
+        for (size_t i = 0; i < sizeof(udef_ops); i++) {
+            uint8_t bad_lz[4] = { udef_ops[i], 0x01U, 0x02U, 0x06U };
+            assert(aex_lzvn_decompress(bad_lz, sizeof(bad_lz), med_out, sizeof(med_out), &got) != 0);
+        }
+
+        /* 7d. LZFSE bvxn block containing 0xC8 + mandatory "bvx$" end marker check */
+        uint8_t bvxn_stream[64];
+        size_t bp = 0;
+        memcpy(bvxn_stream + bp, "bvxn", 4U); bp += 4U;
+        put_le32(bvxn_stream + bp, 19U); bp += 4U;      /* n_raw = 12 + 3 + 4 = 19 */
+        uint8_t bvxn_pay[20];
+        size_t pp = 0;
+        bvxn_pay[pp++] = 0xECU; /* 12 literals */
+        memcpy(bvxn_pay + pp, "ABCDEFGHIJKL", 12U); pp += 12U;
+        bvxn_pay[pp++] = 0xC8U; /* L=3, M=4, D=6 */
+        bvxn_pay[pp++] = 6U;
+        bvxn_pay[pp++] = '!'; bvxn_pay[pp++] = '@'; bvxn_pay[pp++] = '#';
+        bvxn_pay[pp++] = 0x06U;
+        put_le32(bvxn_stream + bp, (uint32_t)pp); bp += 4U;
+        memcpy(bvxn_stream + bp, bvxn_pay, pp); bp += pp;
+        memcpy(bvxn_stream + bp, "bvx$", 4U); bp += 4U;
+
+        uint8_t lzfse_out[64] = { 0 };
+        assert(aex_lzfse_decompress(bvxn_stream, bp, lzfse_out, sizeof(lzfse_out), &got) == 0);
+        assert(got == 19U);
+        assert(memcmp(lzfse_out, "ABCDEFGHIJKL!@#JKL!", 19U) == 0);
+        /* Truncating the trailing "bvx$" MUST fail */
+        assert(aex_lzfse_decompress(bvxn_stream, bp - 4U, lzfse_out, sizeof(lzfse_out), &got) != 0);
+
+#ifdef __APPLE__
+        /* 7e. Live macOS /usr/bin/compression_tool -encode -a lzfse producing BOTH bvxn (with 0xC8) and bvx2 */
+        {
+            const char *in_small = "/tmp/aex_lzfse_small.bin";
+            const char *enc_small = "/tmp/aex_lzfse_small.lzfse";
+            const char *in_big = "/tmp/aex_lzfse_big.bin";
+            const char *enc_big = "/tmp/aex_lzfse_big.lzfse";
+            char sample_small[128];
+            const char *pat = "alpha-beta-gamma-0123456789 ";
+            size_t sp_len = 0;
+            while (sp_len + strlen(pat) < sizeof(sample_small)) {
+                memcpy(sample_small + sp_len, pat, strlen(pat));
+                sp_len += strlen(pat);
+            }
+            FILE *f = fopen(in_small, "wb");
+            assert(f && fwrite(sample_small, 1U, sp_len, f) == sp_len);
+            fclose(f);
+
+            uint8_t sample_big[8192];
+            for (size_t i = 0; i < sizeof(sample_big); i++) {
+                sample_big[i] = (uint8_t)((i * 7U + (i / 17U)) % 95U + 32U);
+            }
+            f = fopen(in_big, "wb");
+            assert(f && fwrite(sample_big, 1U, sizeof(sample_big), f) == sizeof(sample_big));
+            fclose(f);
+
+            char ccmd[512];
+            snprintf(ccmd, sizeof(ccmd),
+                     "/usr/bin/compression_tool -encode -a lzfse -i %s -o %s >/dev/null 2>&1 && "
+                     "/usr/bin/compression_tool -encode -a lzfse -i %s -o %s >/dev/null 2>&1",
+                     in_small, enc_small, in_big, enc_big);
+            assert(system(ccmd) == 0);
+            {
+                uint8_t cbuf[16384], dbuf[16384];
+                f = fopen(enc_small, "rb");
+                assert(f != NULL);
+                size_t clen = fread(cbuf, 1U, sizeof(cbuf), f);
+                fclose(f);
+                assert(clen > 16U && memcmp(cbuf, "bvxn", 4U) == 0);
+                assert(aex_lzfse_decompress(cbuf, clen, dbuf, sizeof(dbuf), &got) == 0);
+                assert(got == sp_len && memcmp(dbuf, sample_small, sp_len) == 0);
+
+                f = fopen(enc_big, "rb");
+                assert(f != NULL);
+                clen = fread(cbuf, 1U, sizeof(cbuf), f);
+                fclose(f);
+                assert(clen > 16U && memcmp(cbuf, "bvx2", 4U) == 0);
+                assert(aex_lzfse_decompress(cbuf, clen, dbuf, sizeof(dbuf), &got) == 0);
+                assert(got == sizeof(sample_big) && memcmp(dbuf, sample_big, sizeof(sample_big)) == 0);
+            }
+            unlink(in_small); unlink(enc_small);
+            unlink(in_big);   unlink(enc_big);
+        }
+#endif
+        printf("  [PASS] LZVN full opcode table (0xA6..0xBF, 0xC0..0xCF, UDEF) + LZFSE bvx$ & live macOS bvxn/bvx2\n");
+    }
+
+    /* 8. decmpfs Uncompressed Markers (Type 7/8/12) & Decompression Error Propagation in HFS+ & APFS */
+    {
+        const char *msg = "Uncompressed decmpfs chunk payload!";
+        size_t mlen = strlen(msg);
+        uint8_t *out = NULL;
+        size_t out_len = 0;
+
+        /* Type 7 inline LZVN uncompressed marker 0x06 */
+        uint8_t x7[16 + 1 + 64];
+        put_le32(x7 + 0U, 0x636D7066U);
+        put_le32(x7 + 4U, 7U);
+        put_le64(x7 + 8U, mlen);
+        x7[16] = 0x06U;
+        memcpy(x7 + 17U, msg, mlen);
+        assert(aex_decmpfs_decompress(x7, 17U + mlen, NULL, 0U, mlen, &out, &out_len) == 0);
+        assert(out_len == mlen && memcmp(out, msg, mlen) == 0);
+        free(out); out = NULL;
+
+        /* Type 8 resource-fork LZVN chunk with 0x06 uncompressed marker */
+        uint8_t x8[16];
+        put_le32(x8 + 0U, 0x636D7066U);
+        put_le32(x8 + 4U, 8U);
+        put_le64(x8 + 8U, mlen);
+        uint8_t r8[8 + 1 + 64];
+        put_le32(r8 + 0U, 8U);
+        put_le32(r8 + 4U, (uint32_t)(8U + 1U + mlen));
+        r8[8] = 0x06U;
+        memcpy(r8 + 9U, msg, mlen);
+        assert(aex_decmpfs_decompress(x8, sizeof(x8), r8, 9U + mlen, mlen, &out, &out_len) == 0);
+        assert(out_len == mlen && memcmp(out, msg, mlen) == 0);
+        free(out); out = NULL;
+
+        /* Type 12 resource-fork LZFSE chunk with 0xFF uncompressed marker */
+        uint8_t x12[16];
+        put_le32(x12 + 0U, 0x636D7066U);
+        put_le32(x12 + 4U, 12U);
+        put_le64(x12 + 8U, mlen);
+        uint8_t r12[8 + 1 + 64];
+        put_le32(r12 + 0U, 8U);
+        put_le32(r12 + 4U, (uint32_t)(8U + 1U + mlen));
+        r12[8] = 0xFFU;
+        memcpy(r12 + 9U, msg, mlen);
+        assert(aex_decmpfs_decompress(x12, sizeof(x12), r12, 9U + mlen, mlen, &out, &out_len) == 0);
+        assert(out_len == mlen && memcmp(out, msg, mlen) == 0);
+        free(out); out = NULL;
+
+        /* HFS+ error propagation on corrupt com.apple.decmpfs */
+        size_t sz = 65536U;
+        uint8_t *img = (uint8_t *)malloc(sz);
+        build_hfsplus_time_machine_image(img, sz);
+        /* Corrupt the inline decmpfs payload (change 0xFF marker to invalid zlib 0x78 0x01 garbage) */
+        uint8_t *an1 = img + 5U * 4096U;
+        for (size_t k = 14U; k + 34U < 4096U; k++) {
+            if (memcmp(an1 + k, "fpmc", 4U) == 0) {
+                an1[k + 16U] = 0x78U;
+                an1[k + 17U] = 0x01U;
+                an1[k + 18U] = 0xFFU;
+                break;
+            }
+        }
+        aex_t *fs = NULL;
+        assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) == 0);
+        uint64_t bino = 0;
+        assert(aex_lookup_path(fs, "/Backups.backupdb/MacBookPro/2026-11-24-090000/Documents/budget.txt", &bino) == 0);
+        char rbuf[64];
+        size_t got = 0;
+        assert(aex_read(fs, bino, 0ULL, sizeof(rbuf), rbuf, &got) != 0);
+        aex_close(fs);
+        free(img);
+
+        /* APFS error propagation on corrupt com.apple.decmpfs */
+        size_t asz = 65536U;
+        uint8_t *aimg = (uint8_t *)malloc(asz);
+        build_apfs_snapshot_image(aimg, asz);
+        /* Rebuild block 7 (live FS B-tree) with inode 16 marked INODE_IS_COMPRESSED (0x20) + corrupt decmpfs XATTR */
+        {
+            uint8_t *fblk = aimg + 7U * 4096U;
+            apfs_leaf_builder_t lb;
+            apfs_leaf_init(&lb, fblk);
+
+            uint8_t ik[8], iv[92];
+            put_le64(ik, (3ULL << 60) | 2ULL);
+            memset(iv, 0, sizeof(iv));
+            put_le64(iv + 0U, 1ULL); put_le64(iv + 8U, 2ULL);
+            put_le32(iv + 56U, 1U); put_le16(iv + 80U, 0040755);
+            apfs_leaf_add(&lb, ik, 8U, iv, sizeof(iv));
+
+            uint8_t dk[21], dv[18];
+            put_le64(dk, (9ULL << 60) | 2ULL);
+            put_le32(dk + 8U, 9U); memcpy(dk + 12U, "note.txt", 9U);
+            memset(dv, 0, sizeof(dv));
+            put_le64(dv + 0U, 16ULL); put_le16(dv + 16U, 8U);
+            apfs_leaf_add(&lb, dk, sizeof(dk), dv, sizeof(dv));
+
+            uint8_t fik[8], fiv[92];
+            put_le64(fik, (3ULL << 60) | 16ULL);
+            memset(fiv, 0, sizeof(fiv));
+            put_le64(fiv + 0U, 2ULL); put_le64(fiv + 8U, 16ULL);
+            put_le32(fiv + 56U, 1U);
+            put_le32(fiv + 68U, 0x20U); /* bsd_flags = UF_COMPRESSED */
+            put_le16(fiv + 80U, 0100644);
+            put_le64(fiv + 84U, 32ULL); /* uncompressed_size = 32 */
+            apfs_leaf_add(&lb, fik, 8U, fiv, sizeof(fiv));
+
+            uint8_t xk[8 + 2 + 18], xv[4 + 16 + 4];
+            put_le64(xk, (4ULL << 60) | 16ULL);
+            put_le16(xk + 8U, 18U);
+            memcpy(xk + 10U, "com.apple.decmpfs", 18U);
+            put_le16(xv + 0U, 2U); /* XATTR_DATA_EMBEDDED */
+            put_le16(xv + 2U, 20U);
+            put_le32(xv + 4U, 0x636D7066U);
+            put_le32(xv + 8U, 3U); /* inline zlib */
+            put_le64(xv + 12U, 32ULL);
+            xv[20] = 0x78U; xv[21] = 0x01U; xv[22] = 0xFFU; xv[23] = 0xFFU; /* corrupt zlib */
+            apfs_leaf_add(&lb, xk, sizeof(xk), xv, sizeof(xv));
+
+            seal_apfs_block(fblk, 200ULL, 20ULL, 0x00000002U, 0x0000000EU);
+        }
+        assert(aex_open_io(mem_read_cb, aimg, asz, NULL, &fs) == 0);
+        uint64_t aino = 0;
+        assert(aex_lookup_path(fs, "/note.txt", &aino) == 0);
+        assert(aex_read(fs, aino, 0ULL, sizeof(rbuf), rbuf, &got) != 0);
+        aex_close(fs);
+        free(aimg);
+        printf("  [PASS] decmpfs uncompressed chunks (type 7/8/12) + HFS+/APFS error propagation\n");
+    }
+
+    /* 9. .sparseimage (sprs v3) Multi-Map Continuation + encrcdsa Partial Chunk + Live macOS Images */
+    {
+        /* 9a. Synthetic sprs v3 spanning 1025 bands (header map 1008 @ +64, cont map 1010 @ +56) */
+        const char *sp_path = "test_sprs_v3_tmp.sparseimage";
+        const uint32_t spb = 2U; /* 1024-byte bands */
+        const uint64_t band_bytes = (uint64_t)spb * 512ULL;
+        const uint32_t total_bands = 1025U;
+        const uint32_t total_sec = total_bands * spb;
+        const uint64_t cont_map_off = 4096ULL + 1008ULL * band_bytes;
+        const uint64_t file_sz = cont_map_off + 4096ULL + 4ULL * band_bytes;
+        uint8_t *sp_buf = (uint8_t *)calloc(1, (size_t)file_sz);
+        assert(sp_buf != NULL);
+
+        /* Header map (offset 0, 1008 entries @ +64) */
+        memcpy(sp_buf, "sprs", 4U);
+        put_be32(sp_buf + 4U, 3U);
+        put_be32(sp_buf + 8U, spb);
+        put_be32(sp_buf + 12U, 1U);
+        put_be32(sp_buf + 16U, total_sec);
+        put_be64(sp_buf + 28U, (uint64_t)total_sec);
+        /* Phys slot 0 -> virtual band 0 (v1=1), Phys slot 1 -> virtual band 1007 (v1=1008) */
+        put_be32(sp_buf + 64U + 0U * 4U, 1U);
+        put_be32(sp_buf + 64U + 1U * 4U, 1008U);
+        memset(sp_buf + 4096ULL + 0ULL * band_bytes, 0x11, (size_t)band_bytes);
+        memset(sp_buf + 4096ULL + 1ULL * band_bytes, 0x22, (size_t)band_bytes);
+
+        /* Continuation map 1 (offset cont_map_off, 1010 entries @ +56) */
+        memcpy(sp_buf + cont_map_off, "sprs", 4U);
+        /* Phys slot 1008 (entry 0 in cont map) -> virtual band 1008 (v1=1009) */
+        put_be32(sp_buf + cont_map_off + 56U + 0U * 4U, 1009U);
+        /* Phys slot 1009 (entry 1 in cont map) -> virtual band 1024 (v1=1025) */
+        put_be32(sp_buf + cont_map_off + 56U + 1U * 4U, 1025U);
+        memset(sp_buf + cont_map_off + 4096ULL + 0ULL * band_bytes, 0x33, (size_t)band_bytes);
+        memset(sp_buf + cont_map_off + 4096ULL + 1ULL * band_bytes, 0x44, (size_t)band_bytes);
+
+        FILE *sf = fopen(sp_path, "wb");
+        assert(sf && fwrite(sp_buf, 1U, (size_t)file_sz, sf) == (size_t)file_sz);
+        fclose(sf);
+        free(sp_buf);
+
+        aex_stream_t *st = NULL;
+        assert(aex_stream_open_path(sp_path, NULL, &st) == 0);
+        uint8_t chk[16];
+        assert(aex_stream_read(st, 0ULL * band_bytes + 32ULL, sizeof(chk), chk) == 0);
+        for (size_t i = 0; i < sizeof(chk); i++) assert(chk[i] == 0x11U);
+        assert(aex_stream_read(st, 500ULL * band_bytes + 32ULL, sizeof(chk), chk) == 0);
+        for (size_t i = 0; i < sizeof(chk); i++) assert(chk[i] == 0x00U);
+        assert(aex_stream_read(st, 1007ULL * band_bytes + 32ULL, sizeof(chk), chk) == 0);
+        for (size_t i = 0; i < sizeof(chk); i++) assert(chk[i] == 0x22U);
+        assert(aex_stream_read(st, 1008ULL * band_bytes + 32ULL, sizeof(chk), chk) == 0);
+        for (size_t i = 0; i < sizeof(chk); i++) assert(chk[i] == 0x33U);
+        assert(aex_stream_read(st, 1024ULL * band_bytes + 32ULL, sizeof(chk), chk) == 0);
+        for (size_t i = 0; i < sizeof(chk); i++) assert(chk[i] == 0x44U);
+        aex_stream_close(st);
+        remove(sp_path);
+
+        /* 9b. Synthetic encrcdsa v2 stream with trailing partial encrypted chunk (4096 + 137 bytes) */
+        {
+            const char *enc_path = "test_encrcdsa_partial_tmp.dmg";
+            const char *pass = "partial-chunk-pw";
+            const uint64_t datasize = 4096ULL + 137ULL;
+            const uint64_t dataoff = 4096ULL;
+            uint8_t plain_data[4096 + 144];
+            memset(plain_data, 0, sizeof(plain_data));
+            for (size_t i = 0; i < datasize; i++) plain_data[i] = (uint8_t)((i * 31U + 7U) & 0xFFU);
+
+            uint8_t salt[20], iv[8], aes_key[16], hmac_key[20];
+            for (size_t i = 0; i < 20U; i++) salt[i] = (uint8_t)(0x50U + i);
+            for (size_t i = 0; i < 8U; i++) iv[i] = (uint8_t)(0x80U + i);
+            for (size_t i = 0; i < 16U; i++) aes_key[i] = (uint8_t)(0xA1U + i);
+            for (size_t i = 0; i < 20U; i++) hmac_key[i] = (uint8_t)(0xB1U + i);
+
+            uint8_t dk[24];
+            aex_pbkdf2_sha1(pass, strlen(pass), salt, 20U, 1000U, dk, 24U);
+            /* Plain keyblob: 16B AES + 20B HMAC + "CKIE\0" (5B) + 7 bytes of 0x07 PKCS#7 pad = 48 bytes */
+            uint8_t kb_plain[48], kb_ct[48], kb_iv[16];
+            memcpy(kb_plain, aes_key, 16U);
+            memcpy(kb_plain + 16U, hmac_key, 20U);
+            memcpy(kb_plain + 36U, "CKIE\0", 5U);
+            memset(kb_plain + 41U, 0x07, 7U);
+            memset(kb_iv, 0, sizeof(kb_iv));
+            memcpy(kb_iv, iv, 8U);
+            test_aes_cbc_encrypt(dk, 24U, kb_iv, kb_plain, kb_ct, sizeof(kb_plain));
+
+            uint8_t file_buf[4096 + 4096 + 144];
+            memset(file_buf, 0, sizeof(file_buf));
+            memcpy(file_buf, "encrcdsa", 8U);
+            put_be32(file_buf + 8U, 2U);           /* version 2 */
+            put_be32(file_buf + 12U, 16U);         /* enc_iv_size */
+            put_be32(file_buf + 24U, 128U);        /* key_bits = 128 */
+            put_be32(file_buf + 52U, 4096U);       /* blocksize = 4096 */
+            put_be64(file_buf + 56U, datasize);    /* non-sector-aligned datasize (4096 + 137) */
+            put_be64(file_buf + 64U, dataoff);     /* dataoffset = 4096 */
+            /* Standard keyblob header starting at +128 */
+            size_t ko = 128U;
+            put_be32(file_buf + ko + 0U, 103U);    /* kdf_algorithm = PBKDF2-HMAC-SHA1 */
+            put_be32(file_buf + ko + 8U, 1000U);   /* kdf_iterations */
+            put_be32(file_buf + ko + 12U, 20U);    /* kdf_salt_len */
+            memcpy(file_buf + ko + 16U, salt, 20U);
+            put_be32(file_buf + ko + 48U, 8U);     /* blob_enc_iv_size */
+            memcpy(file_buf + ko + 52U, iv, 8U);
+            put_be32(file_buf + ko + 84U, 192U);   /* blob_enc_key_bits = 192 */
+            put_be32(file_buf + ko + 88U, 0x80000001U); /* AES-CBC */
+            put_be32(file_buf + ko + 96U, 6U);     /* CBC mode */
+            put_be32(file_buf + ko + 100U, 48U);   /* encrypted_keyblob_size */
+            memcpy(file_buf + ko + 104U, kb_ct, 48U);
+
+            /* Encrypt chunk 0 (4096 bytes) and chunk 1 (144 bytes = round_up_16(137)) */
+            for (uint32_t c = 0; c < 2U; c++) {
+                uint8_t cbe[4], mac[20];
+                put_be32(cbe, c);
+                aex_hmac_sha1(hmac_key, 20U, cbe, 4U, mac);
+                size_t clen = (c == 0) ? 4096U : 144U;
+                test_aes_cbc_encrypt(aes_key, 16U, mac, plain_data + c * 4096U, file_buf + dataoff + c * 4096U, clen);
+            }
+
+            FILE *ef = fopen(enc_path, "wb");
+            assert(ef && fwrite(file_buf, 1U, sizeof(file_buf), ef) == sizeof(file_buf));
+            fclose(ef);
+
+            /* Wrong password must fail with -EACCES */
+            aex_stream_t *est = NULL;
+            assert(aex_stream_open_path(enc_path, "wrong-pw", &est) == -EACCES);
+            assert(est == NULL);
+
+            /* Right password decrypts full stream including trailing 137-byte partial chunk */
+            assert(aex_stream_open_path(enc_path, pass, &est) == 0);
+            uint8_t dec_data[4096 + 137];
+            assert(aex_stream_read(est, 0ULL, sizeof(dec_data), dec_data) == 0);
+            assert(memcmp(dec_data, plain_data, sizeof(dec_data)) == 0);
+            aex_stream_close(est);
+            remove(enc_path);
+        }
+
+#ifdef __APPLE__
+        /* 9c. Real macOS .sparseimage (sprs v3) & Encrypted UDZO .dmg (AES-128 & AES-256) */
+        {
+            const char *real_sp = "/tmp/aex_real_v041.sparseimage";
+            const char *real_dmg128 = "/tmp/aex_real_v041_aes128.dmg";
+            const char *real_dmg256 = "/tmp/aex_real_v041_aes256.dmg";
+            unlink(real_sp); unlink(real_dmg128); unlink(real_dmg256);
+
+            char hcmd[1024];
+            snprintf(hcmd, sizeof(hcmd),
+                     "rm -rf /tmp/aex_v041_src && mkdir -p /tmp/aex_v041_src && "
+                     "printf 'Real macOS sparse & encrcdsa v0.4.1!' > /tmp/aex_v041_src/hello.txt && "
+                     "hdiutil create -format UDSP -imagekey sparse-band-size=16 -fs HFS+ -volname SprsV3 "
+                     "-srcfolder /tmp/aex_v041_src -ov %s >/dev/null 2>&1 && "
+                     "printf 'SecretPass128\\0' | hdiutil create -encryption AES-128 -stdinpass -format UDZO -fs HFS+ "
+                     "-volname EncDMG128 -srcfolder /tmp/aex_v041_src -ov %s >/dev/null 2>&1 && "
+                     "printf 'SecretPass256\\0' | hdiutil create -encryption AES-256 -stdinpass -format UDZO -fs HFS+ "
+                     "-volname EncDMG256 -srcfolder /tmp/aex_v041_src -ov %s >/dev/null 2>&1 && "
+                     "rm -rf /tmp/aex_v041_src",
+                     real_sp, real_dmg128, real_dmg256);
+            assert(system(hcmd) == 0);
+            {
+                aex_t *fs = NULL;
+                uint64_t ino = 0;
+                char buf[64] = "";
+                size_t got = 0;
+
+                assert(aex_open_path(real_sp, NULL, &fs) == 0);
+                assert(aex_lookup_path(fs, "/hello.txt", &ino) == 0);
+                assert(aex_read(fs, ino, 0ULL, sizeof(buf) - 1U, buf, &got) == 0);
+                buf[got] = '\0';
+                assert(strcmp(buf, "Real macOS sparse & encrcdsa v0.4.1!") == 0);
+                aex_close(fs);
+
+                aex_open_options_t eo;
+                memset(&eo, 0, sizeof(eo));
+                eo.partition_index = -1; eo.volume_index = -1;
+                eo.password = "WrongPassword";
+                assert(aex_open_path(real_dmg128, &eo, &fs) == -EACCES);
+
+                eo.password = "SecretPass128";
+                assert(aex_open_path(real_dmg128, &eo, &fs) == 0);
+                assert(aex_lookup_path(fs, "/hello.txt", &ino) == 0);
+                assert(aex_read(fs, ino, 0ULL, sizeof(buf) - 1U, buf, &got) == 0);
+                buf[got] = '\0';
+                assert(strcmp(buf, "Real macOS sparse & encrcdsa v0.4.1!") == 0);
+                aex_close(fs);
+
+                eo.password = "SecretPass256";
+                assert(aex_open_path(real_dmg256, &eo, &fs) == 0);
+                assert(aex_lookup_path(fs, "/hello.txt", &ino) == 0);
+                assert(aex_read(fs, ino, 0ULL, sizeof(buf) - 1U, buf, &got) == 0);
+                buf[got] = '\0';
+                assert(strcmp(buf, "Real macOS sparse & encrcdsa v0.4.1!") == 0);
+                aex_close(fs);
+            }
+            unlink(real_sp); unlink(real_dmg128); unlink(real_dmg256);
+        }
+#endif
+        printf("  [PASS] .sparseimage sprs v3 continuation maps + encrcdsa partial chunks & live macOS UDZO\n");
+    }
+
+    /* 10. FileVault 2 APFS: ONEKEY crypto_id Tweak, Multi-Key Class F / XTS-256 / Unwrap Failure, & OMAP voff Bound */
+    {
+        for (int mode = 0; mode < 2; mode++) {
+            /* mode 0: APFS_FS_ONEKEY (crypto_id tweak != phys_blk);
+             * mode 1: Multi-key (PROTECTION_CLASS_F plaintext, AES-XTS-256 key_len==72, corrupt unwrap -> -EACCES) */
+            const uint32_t bsz = 4096U;
+            size_t sz = 20U * bsz;
+            uint8_t *img = (uint8_t *)calloc(1, sz);
+            assert(img != NULL);
+
+            const char *pw = "fv2-unit-pass";
+            uint8_t nx_uuid[16], vol_uuid[16], salt[16], vek[32], kek[32], pw_dk[32];
+            uint8_t wvek[40], wkek[40];
+            for (size_t i = 0; i < 16U; i++) {
+                nx_uuid[i] = (uint8_t)(0x10U + i);
+                vol_uuid[i] = (uint8_t)(0x20U + i);
+                salt[i] = (uint8_t)(0x30U + i);
+            }
+            for (size_t i = 0; i < 32U; i++) {
+                vek[i] = (uint8_t)(0x40U + i);
+                kek[i] = (uint8_t)(0x60U + i);
+            }
+            aex_pbkdf2_sha256(pw, strlen(pw), salt, 16U, 1000U, pw_dk, 32U);
+            test_aes_key_wrap(pw_dk, 32U, kek, 32U, wkek);
+            test_aes_key_wrap(kek, 32U, vek, 32U, wvek);
+
+            /* Block 0: NXSB with nx_uuid (+72), nx_omap_oid=1 (+160), nx_fs_oid[0]=100 (+184), nx_keybag=(14, 1) (+1280) */
+            uint8_t *nxsb = img + 0U * bsz;
+            put_le32(nxsb + 32U, APFS_NX_MAGIC);
+            put_le32(nxsb + 36U, bsz);
+            put_le64(nxsb + 40U, 20ULL);
+            memcpy(nxsb + 72U, nx_uuid, 16U);
+            put_le64(nxsb + 160U, 1ULL);
+            put_le64(nxsb + 184U, 100ULL);
+            put_le64(nxsb + 1296U, 14ULL);
+            put_le64(nxsb + 1304U, 1ULL);
+            seal_apfs_block(nxsb, 1ULL, 20ULL, 0x80000001U, 0U);
+
+            /* Block 1 & 2: Container OMAP (oid 100 -> block 3 APSB) */
+            uint8_t *comap = img + 1U * bsz;
+            put_le64(comap + 48U, 2ULL);
+            seal_apfs_block(comap, 1ULL, 20ULL, 0x0000000BU, 0U);
+
+            uint8_t *cot = img + 2U * bsz;
+            put_le16(cot + 32U, 0x0001U | 0x0002U | 0x0004U);
+            put_le32(cot + 36U, 1U);
+            put_le16(cot + 42U, 64U);
+            put_le16(cot + 56U, 0U);
+            put_le16(cot + 58U, 16U);
+            put_le64(cot + 120U, 100ULL);
+            put_le64(cot + 128U, 20ULL);
+            put_le64(cot + (4056U - 16U) + 8U, 3ULL);
+            seal_apfs_block(cot, 2ULL, 20ULL, 0x40000002U, 0x0000000BU);
+
+            /* Block 3: Encrypted APSB (no APFS_FS_UNENCRYPTED; mode 0 sets APFS_FS_ONEKEY=0x08) */
+            uint8_t *apsb = img + 3U * bsz;
+            put_le32(apsb + 32U, APFS_VOL_MAGIC);
+            put_le64(apsb + 56U, 0x01ULL);
+            put_le64(apsb + 128U, 4ULL);
+            put_le64(apsb + 136U, 200ULL);
+            memcpy(apsb + 240U, vol_uuid, 16U);
+            put_le64(apsb + 264U, (mode == 0) ? 0x08ULL : 0x00ULL);
+            strcpy((char *)(apsb + 704U), (mode == 0) ? "FV2OneKey" : "FV2MultiKey");
+            seal_apfs_block(apsb, 100ULL, 20ULL, 0x4000000DU, 0U);
+
+            /* Block 4 & 5: Volume OMAP (oid 200 -> block 7 FS tree) */
+            uint8_t *vomap = img + 4U * bsz;
+            put_le64(vomap + 48U, 5ULL);
+            seal_apfs_block(vomap, 4ULL, 20ULL, 0x0000000BU, 0U);
+
+            uint8_t *vot = img + 5U * bsz;
+            put_le16(vot + 32U, 0x0001U | 0x0002U | 0x0004U);
+            put_le32(vot + 36U, 1U);
+            put_le16(vot + 42U, 64U);
+            put_le16(vot + 56U, 0U);
+            put_le16(vot + 58U, 16U);
+            put_le64(vot + 120U, 200ULL);
+            put_le64(vot + 128U, 20ULL);
+            put_le64(vot + (4056U - 16U) + 8U, 7ULL);
+            seal_apfs_block(vot, 5ULL, 20ULL, 0x40000002U, 0x0000000BU);
+
+            /* Block 14: Container keybag (encrypted with nx_uuid as XTS-128 key) */
+            uint8_t *ckb = img + 14U * bsz;
+            put_le16(ckb + 32U, 2U); /* version */
+            put_le16(ckb + 34U, 2U); /* 2 entries */
+            /* Entry 0 @ +48: KB_TAG_VOLUME_KEY (2) -> DER octet string 0x04 0x28 + wvek(40) */
+            memcpy(ckb + 48U, vol_uuid, 16U);
+            put_le16(ckb + 48U + 16U, 2U);
+            put_le16(ckb + 48U + 18U, 42U);
+            ckb[48U + 24U] = 0x04U;
+            ckb[48U + 25U] = 40U;
+            memcpy(ckb + 48U + 26U, wvek, 40U);
+            /* Next entry @ 48 + ((24 + 42 + 15) & ~15) = 48 + 80 = 128: KB_TAG_VOLUME_UNLOCK_RECORDS (3) -> block 15, 1 blk */
+            memcpy(ckb + 128U, vol_uuid, 16U);
+            put_le16(ckb + 128U + 16U, 3U);
+            put_le16(ckb + 128U + 18U, 16U);
+            put_le64(ckb + 128U + 24U, 15ULL);
+            put_le64(ckb + 128U + 32U, 1ULL);
+            seal_apfs_block(ckb, 14ULL, 20ULL, 0x6B657973U, 0U);
+            test_aes_xts_encrypt_blocks(nx_uuid, 16U, nx_uuid, 16U, 14ULL, bsz, ckb, 1U);
+
+            /* Block 15: Volume unlock records keybag (encrypted with vol_uuid as XTS-128 key) */
+            uint8_t *vkb = img + 15U * bsz;
+            put_le16(vkb + 32U, 2U);
+            put_le16(vkb + 34U, 1U);
+            memcpy(vkb + 48U, vol_uuid, 16U);
+            put_le16(vkb + 48U + 16U, 3U);
+            /* TLV: 0x83 40 wkek | 0x84 2 0x03 0xE8 (1000) | 0x85 16 salt -> 42 + 4 + 18 = 64 bytes */
+            put_le16(vkb + 48U + 18U, 64U);
+            uint8_t *vd = vkb + 48U + 24U;
+            vd[0] = 0x83U; vd[1] = 40U; memcpy(vd + 2U, wkek, 40U);
+            vd[42] = 0x84U; vd[43] = 2U; put_be16(vd + 44U, 1000U);
+            vd[46] = 0x85U; vd[47] = 16U; memcpy(vd + 48U, salt, 16U);
+            seal_apfs_block(vkb, 15ULL, 20ULL, 0x72656373U, 0U);
+            test_aes_xts_encrypt_blocks(vol_uuid, 16U, vol_uuid, 16U, 15ULL, bsz, vkb, 1U);
+
+            /* Block 7: FS B-tree (note: encrypted with VEK at paddr=7!) */
+            uint8_t *fblk = img + 7U * bsz;
+            apfs_leaf_builder_t lb;
+            apfs_leaf_init(&lb, fblk);
+
+            /* Root inode 2 */
+            uint8_t ik[8], iv[92];
+            put_le64(ik, (3ULL << 60) | 2ULL);
+            memset(iv, 0, sizeof(iv));
+            put_le64(iv + 0U, 1ULL); put_le64(iv + 8U, 2ULL);
+            put_le32(iv + 56U, 1U); put_le16(iv + 80U, 0040755);
+            apfs_leaf_add(&lb, ik, 8U, iv, sizeof(iv));
+
+            if (mode == 0) {
+                const char *fn = "onekey.txt";
+                uint8_t dk[32], dv[18];
+                size_t fnlen = strlen(fn) + 1U;
+                put_le64(dk, (9ULL << 60) | 2ULL);
+                put_le32(dk + 8U, (uint32_t)fnlen);
+                memcpy(dk + 12U, fn, fnlen);
+                memset(dv, 0, sizeof(dv));
+                put_le64(dv + 0U, 16ULL); put_le16(dv + 16U, 8U);
+                apfs_leaf_add(&lb, dk, (uint16_t)(12U + fnlen), dv, sizeof(dv));
+
+                uint8_t fik[8], fiv[92 + 4 + 4 + 40];
+                put_le64(fik, (3ULL << 60) | 16ULL);
+                memset(fiv, 0, sizeof(fiv));
+                put_le64(fiv + 0U, 2ULL); put_le64(fiv + 8U, 16ULL);
+                put_le32(fiv + 56U, 1U); put_le16(fiv + 80U, 0100644);
+                put_le16(fiv + 92U, 1U); put_le16(fiv + 94U, 40U);
+                fiv[96] = 8U; put_le16(fiv + 98U, 40U);
+                put_le64(fiv + 100U, 2ULL * bsz);
+                put_le64(fiv + 108U, 2ULL * bsz);
+                apfs_leaf_add(&lb, fik, 8U, fiv, sizeof(fiv));
+
+                uint8_t ek[16], ev[24];
+                put_le64(ek + 0U, (8ULL << 60) | 16ULL);
+                put_le64(ek + 8U, 0ULL);
+                put_le64(ev + 0U, 2ULL * bsz);
+                put_le64(ev + 8U, 10ULL);     /* phys_blk = 10 */
+                put_le64(ev + 16U, 0x55555ULL); /* crypto_id tweak = 0x55555 != 10! */
+                apfs_leaf_add(&lb, ek, sizeof(ek), ev, sizeof(ev));
+
+                memset(img + 10U * bsz, 'P', bsz);
+                memset(img + 11U * bsz, 'Q', bsz);
+                test_aes_xts_encrypt_blocks(vek, 16U, vek + 16U, 16U, 0x55555ULL, bsz, img + 10U * bsz, 2U);
+            } else {
+                /* Multi-key: 3 files (ino 16 = Class F plaintext, ino 17 = XTS-256 wrapped 72B, ino 18 = bad wrapped key) */
+                const char *names[3] = { "class_f.txt", "xts256.txt", "badkey.txt" };
+                for (int i = 0; i < 3; i++) {
+                    uint8_t dk[32], dv[18];
+                    size_t fnlen = strlen(names[i]) + 1U;
+                    put_le64(dk, (9ULL << 60) | 2ULL);
+                    put_le32(dk + 8U, (uint32_t)fnlen);
+                    memcpy(dk + 12U, names[i], fnlen);
+                    memset(dv, 0, sizeof(dv));
+                    put_le64(dv + 0U, 16ULL + (uint64_t)i); put_le16(dv + 16U, 8U);
+                    apfs_leaf_add(&lb, dk, (uint16_t)(12U + fnlen), dv, sizeof(dv));
+                }
+                const char *p_cf = "Class F plaintext content!";
+                const char *p_256 = "AES-XTS-256 per-file decrypted!";
+                memcpy(img + 10U * bsz, p_cf, strlen(p_cf)); /* plaintext on disk */
+
+                uint8_t fkey256[64], wf256[72];
+                for (size_t i = 0; i < 64U; i++) fkey256[i] = (uint8_t)(0x90U + i);
+                test_aes_key_wrap(vek, 32U, fkey256, 64U, wf256);
+                memcpy(img + 11U * bsz, p_256, strlen(p_256));
+                test_aes_xts_encrypt_blocks(fkey256, 32U, fkey256 + 32U, 32U, 11ULL, bsz, img + 11U * bsz, 1U);
+
+                memset(img + 12U * bsz, 0xEE, bsz);
+
+                uint64_t sizes[3] = { strlen(p_cf), strlen(p_256), 32ULL };
+                for (int i = 0; i < 3; i++) {
+                    uint64_t fid = 16ULL + (uint64_t)i;
+                    uint8_t fik[8], fiv[92 + 4 + 4 + 40];
+                    put_le64(fik, (3ULL << 60) | fid);
+                    memset(fiv, 0, sizeof(fiv));
+                    put_le64(fiv + 0U, 2ULL); put_le64(fiv + 8U, fid);
+                    put_le32(fiv + 56U, 1U); put_le16(fiv + 80U, 0100644);
+                    put_le16(fiv + 92U, 1U); put_le16(fiv + 94U, 40U);
+                    fiv[96] = 8U; put_le16(fiv + 98U, 40U);
+                    put_le64(fiv + 100U, sizes[i]); put_le64(fiv + 108U, bsz);
+                    apfs_leaf_add(&lb, fik, 8U, fiv, sizeof(fiv));
+
+                    uint8_t ek[16], ev[24];
+                    put_le64(ek + 0U, (8ULL << 60) | fid);
+                    put_le64(ek + 8U, 0ULL);
+                    put_le64(ev + 0U, bsz);
+                    put_le64(ev + 8U, 10ULL + (uint64_t)i);
+                    put_le64(ev + 16U, 500ULL + (uint64_t)i);
+                    apfs_leaf_add(&lb, ek, sizeof(ek), ev, sizeof(ev));
+                }
+
+                /* CRYPTO_STATE records (type 5) for crypto_id 500, 501, 502 (sorted by oid!) */
+                /* 500: PROTECTION_CLASS_F (6), key_len = 0 */
+                uint8_t ck[8], cv0[24];
+                put_le64(ck, (5ULL << 60) | 500ULL);
+                memset(cv0, 0, sizeof(cv0));
+                put_le32(cv0 + 12U, 6U); /* class F */
+                put_le16(cv0 + 22U, 0U); /* key_len = 0 */
+                apfs_leaf_add(&lb, ck, 8U, cv0, sizeof(cv0));
+
+                /* 501: AES-XTS-256 wrapped key (72 bytes) */
+                uint8_t cv1[24 + 72];
+                put_le64(ck, (5ULL << 60) | 501ULL);
+                memset(cv1, 0, sizeof(cv1));
+                put_le32(cv1 + 12U, 4U); /* class D */
+                put_le16(cv1 + 22U, 72U);
+                memcpy(cv1 + 24U, wf256, 72U);
+                apfs_leaf_add(&lb, ck, 8U, cv1, sizeof(cv1));
+
+                /* 502: Corrupt 40-byte wrapped key -> must return -EACCES */
+                uint8_t cv2[24 + 40];
+                put_le64(ck, (5ULL << 60) | 502ULL);
+                memset(cv2, 0, sizeof(cv2));
+                put_le32(cv2 + 12U, 4U);
+                put_le16(cv2 + 22U, 40U);
+                memset(cv2 + 24U, 0xDE, 40U);
+                apfs_leaf_add(&lb, ck, 8U, cv2, sizeof(cv2));
+            }
+
+            seal_apfs_block(fblk, 200ULL, 20ULL, 0x00000002U, 0x0000000EU);
+            test_aes_xts_encrypt_blocks(vek, 16U, vek + 16U, 16U, 7ULL, bsz, fblk, 1U);
+
+            aex_open_options_t eo;
+            memset(&eo, 0, sizeof(eo));
+            eo.partition_index = -1; eo.volume_index = -1; eo.password = pw;
+            aex_t *fs = NULL;
+            assert(aex_open_io(mem_read_cb, img, sz, &eo, &fs) == 0);
+
+            if (mode == 0) {
+                uint64_t ino = 0;
+                assert(aex_lookup_path(fs, "/onekey.txt", &ino) == 0);
+                uint8_t *rbuf = (uint8_t *)calloc(1, 2U * bsz);
+                size_t got = 0;
+                assert(aex_read(fs, ino, 0ULL, 2U * bsz, rbuf, &got) == 0);
+                assert(got == 2U * bsz);
+                for (size_t i = 0; i < bsz; i++) assert(rbuf[i] == 'P');
+                for (size_t i = 0; i < bsz; i++) assert(rbuf[bsz + i] == 'Q');
+                free(rbuf);
+            } else {
+                uint64_t ino = 0;
+                char rbuf[64] = "";
+                size_t got = 0;
+                assert(aex_lookup_path(fs, "/class_f.txt", &ino) == 0);
+                assert(aex_read(fs, ino, 0ULL, sizeof(rbuf) - 1U, rbuf, &got) == 0);
+                rbuf[got] = '\0';
+                assert(strcmp(rbuf, "Class F plaintext content!") == 0);
+
+                assert(aex_lookup_path(fs, "/xts256.txt", &ino) == 0);
+                assert(aex_read(fs, ino, 0ULL, sizeof(rbuf) - 1U, rbuf, &got) == 0);
+                rbuf[got] = '\0';
+                assert(strcmp(rbuf, "AES-XTS-256 per-file decrypted!") == 0);
+
+                assert(aex_lookup_path(fs, "/badkey.txt", &ino) == 0);
+                assert(aex_read(fs, ino, 0ULL, 32U, rbuf, &got) == -EACCES);
+            }
+            aex_close(fs);
+            free(img);
+        }
+
+        /* 10b. APFS OMAP root node voff footer bound rejection (voff < 16 on root leaf must not read footer) */
+        {
+            size_t sz = 65536U;
+            uint8_t *img = (uint8_t *)malloc(sz);
+            build_apfs_snapshot_image(img, sz);
+            uint8_t *cot = img + 2U * 4096U;
+            put_le16(cot + 58U, 8U); /* voff = 8 < 16 -> would overlap 40B root footer */
+            seal_apfs_block(cot, 2ULL, 20ULL, 0x40000002U, 0x0000000BU);
+            aex_t *fs = NULL;
+            assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) != 0);
+            assert(fs == NULL);
+            free(img);
+        }
+        printf("  [PASS] FileVault 2 APFS (ONEKEY crypto_id tweak, Class F, XTS-256, strict unwrap, OMAP voff bound)\n");
+    }
+
+    /* 11. HFS+ >16 Extents, Classic HFS Overflow, Pre-1970 Timestamps, Multi-Level RW Delete & Overflow Shrink */
+    {
+        /* 11a. HFS+ 24-extent file across 2-level Extents Overflow B-tree */
+        {
+            const uint32_t bsz = 4096U;
+            const uint32_t total_blks = 64U;
+            uint8_t *img = (uint8_t *)calloc(1, (size_t)total_blks * bsz);
+            assert(img != NULL);
+            uint8_t *vh = img + 1024U;
+            put_be16(vh + 0U, 0x482BU);
+            put_be16(vh + 2U, 4U);
+            put_be32(vh + 40U, bsz);
+            put_be32(vh + 44U, total_blks);
+            put_be32(vh + 48U, 10U);
+            /* Extents Overflow File: blocks 2..5 (node 0=hdr, node 1=index root, node 2=leaf1, node 3=leaf2) */
+            put_be64(vh + 192U + 0U, 4ULL * bsz);
+            put_be32(vh + 192U + 12U, 4U);
+            put_be32(vh + 192U + 16U, 2U);
+            put_be32(vh + 192U + 20U, 4U);
+            /* Catalog File: blocks 6..7 (node 0=hdr, node 1=leaf) */
+            put_be64(vh + 272U + 0U, 2ULL * bsz);
+            put_be32(vh + 272U + 12U, 2U);
+            put_be32(vh + 272U + 16U, 6U);
+            put_be32(vh + 272U + 20U, 2U);
+
+            /* Extents Overflow Node 0 (Header): depth=2, root=1, firstLeaf=2, totalNodes=4 */
+            uint8_t *en0 = img + 2U * bsz;
+            en0[8] = 1;
+            put_be16(en0 + 10U, 1U);
+            put_be16(en0 + 14U + 0U, 2U);  /* treeDepth */
+            put_be32(en0 + 14U + 2U, 1U);  /* rootNode = 1 */
+            put_be32(en0 + 14U + 10U, 2U); /* firstLeafNode = 2 */
+            put_be16(en0 + 14U + 18U, (uint16_t)bsz);
+            put_be32(en0 + 14U + 22U, 4U); /* totalNodes = 4 */
+            put_be16(en0 + bsz - 2U, 14U);
+
+            /* Extents Overflow Node 1 (Index Root): points to leaf 2 (startBlock 8) and leaf 3 (startBlock 16) */
+            uint8_t *en1 = img + 3U * bsz;
+            en1[8] = 0; /* index */
+            en1[9] = 2; /* height 2 */
+            put_be16(en1 + 10U, 2U);
+            /* Rec 0 @ 14: key(len=10, fork=0, cnid=16, startBlock=8) -> child 2 */
+            put_be16(en1 + 14U, 10U); en1[16] = 0U; put_be32(en1 + 18U, 16U); put_be32(en1 + 22U, 8U);
+            put_be32(en1 + 26U, 2U);
+            /* Rec 1 @ 30: key(len=10, fork=0, cnid=16, startBlock=16) -> child 3 */
+            put_be16(en1 + 30U, 10U); en1[32] = 0U; put_be32(en1 + 34U, 16U); put_be32(en1 + 38U, 16U);
+            put_be32(en1 + 42U, 3U);
+            put_be16(en1 + bsz - 2U, 14U);
+            put_be16(en1 + bsz - 4U, 30U);
+            put_be16(en1 + bsz - 6U, 46U);
+
+            /* Extents Overflow Leaf 2 (extents 8..15 -> physical blocks 20..27) */
+            uint8_t *en2 = img + 4U * bsz;
+            put_be32(en2 + 0U, 3U); /* fLink = 3 */
+            en2[8] = (uint8_t)-1; en2[9] = 1;
+            put_be16(en2 + 10U, 1U);
+            put_be16(en2 + 14U, 10U); en2[16] = 0U; put_be32(en2 + 18U, 16U); put_be32(en2 + 22U, 8U);
+            for (uint32_t i = 0; i < 8U; i++) {
+                put_be32(en2 + 26U + i * 8U, 20U + i);
+                put_be32(en2 + 30U + i * 8U, 1U);
+            }
+            put_be16(en2 + bsz - 2U, 14U);
+            put_be16(en2 + bsz - 4U, 90U);
+
+            /* Extents Overflow Leaf 3 (extents 16..23 -> physical blocks 30..37) */
+            uint8_t *en3 = img + 5U * bsz;
+            put_be32(en3 + 4U, 2U); /* bLink = 2 */
+            en3[8] = (uint8_t)-1; en3[9] = 1;
+            put_be16(en3 + 10U, 1U);
+            put_be16(en3 + 14U, 10U); en3[16] = 0U; put_be32(en3 + 18U, 16U); put_be32(en3 + 22U, 16U);
+            for (uint32_t i = 0; i < 8U; i++) {
+                put_be32(en3 + 26U + i * 8U, 30U + i);
+                put_be32(en3 + 30U + i * 8U, 1U);
+            }
+            put_be16(en3 + bsz - 2U, 14U);
+            put_be16(en3 + bsz - 4U, 90U);
+
+            /* Catalog Header & Leaf with root (CNID 2) + fragmented.bin (CNID 16, 24 extents) */
+            uint8_t *cn0 = img + 6U * bsz;
+            cn0[8] = 1; put_be16(cn0 + 10U, 1U);
+            put_be32(cn0 + 14U + 10U, 1U);
+            put_be16(cn0 + 14U + 18U, (uint16_t)bsz);
+            put_be32(cn0 + 14U + 22U, 2U);
+            put_be16(cn0 + bsz - 2U, 14U);
+
+            uint8_t *cn1 = img + 7U * bsz;
+            cn1[8] = (uint8_t)-1; put_be16(cn1 + 10U, 2U);
+            uint16_t u16[32];
+            size_t cur = 14U, r0 = cur;
+            size_t ulen = ascii_to_u16("FragVol", u16);
+            cur = write_hfsp_cat_key(cn1, cur, 1U, u16, ulen);
+            put_be16(cn1 + cur, 1U); put_be32(cn1 + cur + 8U, 2U);
+            cur += 88U;
+            size_t r1 = cur;
+            ulen = ascii_to_u16("fragmented.bin", u16);
+            cur = write_hfsp_cat_key(cn1, cur, 2U, u16, ulen);
+            put_be16(cn1 + cur, 2U);
+            put_be32(cn1 + cur + 8U, 16U);
+            put_be16(cn1 + cur + 42U, 0100644);
+            put_be64(cn1 + cur + 88U + 0U, 24ULL * bsz);
+            put_be32(cn1 + cur + 88U + 12U, 24U);
+            /* Inline extents 0..7 -> physical blocks 10..17 */
+            for (uint32_t i = 0; i < 8U; i++) {
+                put_be32(cn1 + cur + 88U + 16U + i * 8U, 10U + i);
+                put_be32(cn1 + cur + 88U + 20U + i * 8U, 1U);
+            }
+            cur += 248U;
+            put_be16(cn1 + bsz - 2U, (uint16_t)r0);
+            put_be16(cn1 + bsz - 4U, (uint16_t)r1);
+            put_be16(cn1 + bsz - 6U, (uint16_t)cur);
+
+            /* Fill all 24 physical blocks with distinct byte patterns (0xA0 + i) */
+            for (uint32_t i = 0; i < 8U; i++)  memset(img + (10U + i) * bsz, (int)(0xA0U + i), bsz);
+            for (uint32_t i = 0; i < 8U; i++)  memset(img + (20U + i) * bsz, (int)(0xA8U + i), bsz);
+            for (uint32_t i = 0; i < 8U; i++)  memset(img + (30U + i) * bsz, (int)(0xB0U + i), bsz);
+
+            aex_t *fs = NULL;
+            assert(aex_open_io(mem_read_cb, img, (size_t)total_blks * bsz, NULL, &fs) == 0);
+            uint64_t fino = 0;
+            assert(aex_lookup_path(fs, "/fragmented.bin", &fino) == 0);
+            uint8_t *rbuf = (uint8_t *)malloc(24U * bsz);
+            size_t got = 0;
+            assert(aex_read(fs, fino, 0ULL, 24U * bsz, rbuf, &got) == 0);
+            assert(got == 24U * bsz);
+            for (uint32_t i = 0; i < 24U; i++) {
+                assert(rbuf[i * bsz] == (uint8_t)(0xA0U + i));
+                assert(rbuf[i * bsz + bsz - 1U] == (uint8_t)(0xA0U + i));
+            }
+            free(rbuf);
+            aex_close(fs);
+            free(img);
+        }
+
+        /* 11b. Classic HFS 5-extent file (3 inline + 2 overflow in Classic Extents B-tree) */
+        {
+            size_t sz = 32768U;
+            uint8_t *img = (uint8_t *)malloc(sz);
+            build_classic_hfs_image(img, sz);
+            uint8_t *mdb = img + 1024U;
+            /* Extents Overflow File: 2 nodes of 512B at alloc block 4 (offset 2048 + 4*512 = 4096) */
+            put_be32(mdb + 130U, 1024U);
+            put_be16(mdb + 134U, 4U); put_be16(mdb + 136U, 2U);
+            /* Node 0 (Header) at block 4 */
+            uint8_t *en0 = img + 2048U + 4U * 512U;
+            en0[8] = 1; put_be16(en0 + 10U, 1U);
+            put_be32(en0 + 14U + 10U, 1U); put_be16(en0 + 14U + 18U, 512U);
+            put_be32(en0 + 14U + 22U, 2U); put_be16(en0 + 510U, 14U);
+            /* Node 1 (Leaf) at block 5: overflow for CNID 16, fork 0, startBlock 3 -> blks 14 & 16 */
+            uint8_t *en1 = img + 2048U + 5U * 512U;
+            en1[8] = (uint8_t)-1; put_be16(en1 + 10U, 1U);
+            en1[14] = 7U; en1[15] = 0U; put_be32(en1 + 16U, 16U); put_be16(en1 + 20U, 3U);
+            put_be16(en1 + 22U, 14U); put_be16(en1 + 24U, 1U);
+            put_be16(en1 + 26U, 16U); put_be16(en1 + 28U, 1U);
+            put_be16(en1 + 510U, 14U); put_be16(en1 + 508U, 34U);
+
+            /* Update /ReadMe.txt (CNID 16) in Catalog Node 1 to have 5 blocks (blks 8, 10, 12 inline + 14, 16 overflow) */
+            uint8_t *n1 = img + 2560U;
+            size_t d1 = 110U + 18U;
+            put_be32(n1 + d1 + 26U, 5U * 512U);
+            put_be16(n1 + d1 + 74U, 8U);  put_be16(n1 + d1 + 76U, 1U);
+            put_be16(n1 + d1 + 78U, 10U); put_be16(n1 + d1 + 80U, 1U);
+            put_be16(n1 + d1 + 82U, 12U); put_be16(n1 + d1 + 84U, 1U);
+            const uint16_t pblks[5] = { 8U, 10U, 12U, 14U, 16U };
+            for (int i = 0; i < 5; i++) memset(img + 2048U + pblks[i] * 512U, '1' + i, 512U);
+
+            aex_t *fs = NULL;
+            assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) == 0);
+            uint64_t rino = 0;
+            assert(aex_lookup_path(fs, "/ReadMe.txt", &rino) == 0);
+            uint8_t rbuf[5 * 512];
+            size_t got = 0;
+            assert(aex_read(fs, rino, 0ULL, sizeof(rbuf), rbuf, &got) == 0);
+            assert(got == sizeof(rbuf));
+            for (int i = 0; i < 5; i++) assert(rbuf[i * 512] == (uint8_t)('1' + i));
+            aex_close(fs);
+            free(img);
+        }
+
+        /* 11c. RW HFS+: Pre-1970 timestamps, multi-level (depth>=3) cat_btree_delete emptying leaves & index nodes,
+         * and overflow extent shrinking (freeing overflow blocks + Extents Overflow B-tree cleanup) */
+        {
+            const uint32_t bsz = 4096U;
+            size_t sz = 512U * bsz; /* 2 MB in-memory RW HFS+ */
+            uint8_t *img = (uint8_t *)calloc(1, sz);
+            assert(img != NULL);
+            /* Build RW HFS+ image with 512-byte Catalog nodes so ~80 files force a depth >= 3 Catalog B-tree! */
+            uint8_t *vh = img + 1024U;
+            put_be16(vh + 0U, 0x482BU);
+            put_be16(vh + 2U, 4U);
+            put_be32(vh + 4U, (1U << 8)); /* unmounted clean, unjournaled */
+            put_be32(vh + 40U, bsz);
+            put_be32(vh + 44U, 512U);
+            put_be32(vh + 48U, 460U);
+            put_be32(vh + 64U, 100U); /* nextCatalogID */
+
+            /* Allocation bitmap at block 1 */
+            put_be64(vh + 112U + 0U, bsz);
+            put_be32(vh + 112U + 12U, 1U);
+            put_be32(vh + 112U + 16U, 1U);
+            put_be32(vh + 112U + 20U, 1U);
+            /* Mark blocks 0..75 as allocated (0..51 metadata + 52..63 frag_a + 64..75 frag_b) */
+            uint8_t *bm = img + 1U * bsz;
+            for (uint32_t b = 0; b < 76U; b++) bm[b >> 3] |= (uint8_t)(0x80U >> (b & 7U));
+            put_be32(vh + 48U, 512U - 76U); /* freeBlocks */
+
+            /* Extents Overflow B-tree: blocks 2..9 (8 blocks = 8 nodes of 4096B) */
+            put_be64(vh + 192U + 0U, 8ULL * bsz);
+            put_be32(vh + 192U + 12U, 8U);
+            put_be32(vh + 192U + 16U, 2U);
+            put_be32(vh + 192U + 20U, 8U);
+            uint8_t *en0 = img + 2U * bsz;
+            en0[8] = 1; put_be16(en0 + 10U, 3U);
+            put_be16(en0 + 14U + 0U, 1U);  /* depth = 1 */
+            put_be32(en0 + 14U + 2U, 1U);  /* root = 1 */
+            put_be32(en0 + 14U + 6U, 2U);  /* leafRecords = 2 */
+            put_be32(en0 + 14U + 10U, 1U); /* firstLeaf = 1 */
+            put_be32(en0 + 14U + 14U, 1U); /* lastLeaf = 1 */
+            put_be16(en0 + 14U + 18U, (uint16_t)bsz);
+            put_be16(en0 + 14U + 20U, 10U);
+            put_be32(en0 + 14U + 22U, 8U); /* totalNodes */
+            put_be32(en0 + 14U + 26U, 6U); /* freeNodes */
+            put_be16(en0 + bsz - 2U, 14U);
+            put_be16(en0 + bsz - 4U, 120U);
+            put_be16(en0 + bsz - 6U, 248U);
+            en0[248] = 0xC0U; /* nodes 0 & 1 allocated */
+            uint8_t *en1 = img + 3U * bsz;
+            en1[8] = (uint8_t)-1; en1[9] = 1; put_be16(en1 + 10U, 2U);
+            /* Overflow Rec 0: CNID 50 (frag_a), fork 0, startBlock 8 -> blocks 60..63 (4 non-contiguous 1-block extents) */
+            put_be16(en1 + 14U, 10U); en1[16] = 0U; put_be32(en1 + 18U, 50U); put_be32(en1 + 22U, 8U);
+            for (uint32_t i = 0; i < 4U; i++) {
+                put_be32(en1 + 26U + i * 8U, 60U + i);
+                put_be32(en1 + 30U + i * 8U, 1U);
+            }
+            /* Overflow Rec 1: CNID 51 (frag_b), fork 0, startBlock 8 -> blocks 72..75 */
+            put_be16(en1 + 90U, 10U); en1[92] = 0U; put_be32(en1 + 94U, 51U); put_be32(en1 + 98U, 8U);
+            for (uint32_t i = 0; i < 4U; i++) {
+                put_be32(en1 + 102U + i * 8U, 72U + i);
+                put_be32(en1 + 106U + i * 8U, 1U);
+            }
+            put_be16(en1 + bsz - 2U, 14U);
+            put_be16(en1 + bsz - 4U, 90U);
+            put_be16(en1 + bsz - 6U, 166U);
+
+            /* Fill frag_a blocks 52..63 with pattern (0x30+i) and frag_b blocks 64..75 with 0xA5 */
+            for (uint32_t i = 0; i < 12U; i++) memset(img + (52U + i) * bsz, (int)(0x30U + i), bsz);
+            for (uint32_t i = 0; i < 12U; i++) memset(img + (64U + i) * bsz, 0xA5, bsz);
+
+            /* Catalog B-tree: blocks 10..51 (42 blocks * 4 nodes/block = 168 nodes of 1024B) */
+            const uint32_t c_nsz = 1024U;
+            const uint32_t c_nodes = 42U * (bsz / c_nsz);
+            put_be64(vh + 272U + 0U, 42ULL * bsz);
+            put_be32(vh + 272U + 12U, 42U);
+            put_be32(vh + 272U + 16U, 10U);
+            put_be32(vh + 272U + 20U, 42U);
+            uint8_t *cn0 = img + 10U * bsz;
+            cn0[8] = 1; put_be16(cn0 + 10U, 3U);
+            put_be16(cn0 + 14U + 0U, 1U);
+            put_be32(cn0 + 14U + 2U, 1U);
+            put_be32(cn0 + 14U + 6U, 4U);
+            put_be32(cn0 + 14U + 10U, 1U);
+            put_be32(cn0 + 14U + 14U, 1U);
+            put_be16(cn0 + 14U + 18U, (uint16_t)c_nsz);
+            put_be16(cn0 + 14U + 20U, 64U); /* fixed 64B index keys -> 14 children/index node -> depth 3 at ~60 files */
+            put_be32(cn0 + 14U + 22U, c_nodes);
+            put_be32(cn0 + 14U + 26U, c_nodes - 2U);
+            put_be16(cn0 + c_nsz - 2U, 14U);
+            put_be16(cn0 + c_nsz - 4U, 120U);
+            put_be16(cn0 + c_nsz - 6U, 248U);
+            put_be16(cn0 + c_nsz - 8U, (uint16_t)(c_nsz - 8U));
+            cn0[248] = 0xC0U; /* nodes 0 & 1 used */
+
+            uint8_t *cn1 = cn0 + c_nsz;
+            cn1[8] = (uint8_t)-1; cn1[9] = 1; put_be16(cn1 + 10U, 4U);
+            uint16_t u16[32];
+            size_t cur = 14U, r0 = cur;
+            size_t ulen = ascii_to_u16("DeepTreeVol", u16);
+            cur = write_hfsp_cat_key(cn1, cur, 1U, u16, ulen);
+            put_be16(cn1 + cur, 1U); put_be32(cn1 + cur + 8U, 2U);
+            cur += 88U;
+            size_t r1 = cur;
+            /* Folder thread record for root CNID 2 */
+            put_be16(cn1 + cur, 6U); put_be32(cn1 + cur + 2U, 2U); put_be16(cn1 + cur + 6U, 0U);
+            cur += 8U;
+            put_be16(cn1 + cur, 3U); put_be32(cn1 + cur + 4U, 1U);
+            put_be16(cn1 + cur + 8U, (uint16_t)ulen);
+            for (size_t i = 0; i < ulen; i++) put_be16(cn1 + cur + 10U + i * 2U, u16[i]);
+            cur += 10U + ulen * 2U;
+            /* Pre-populated fragmented files frag_a.bin (CNID 50) & frag_b.bin (CNID 51) */
+            size_t r2 = cur;
+            ulen = ascii_to_u16("frag_a.bin", u16);
+            cur = write_hfsp_cat_key(cn1, cur, 2U, u16, ulen);
+            put_be16(cn1 + cur, 2U); put_be32(cn1 + cur + 8U, 50U); put_be16(cn1 + cur + 42U, 0100644);
+            put_be64(cn1 + cur + 88U + 0U, 12ULL * bsz); put_be32(cn1 + cur + 88U + 12U, 12U);
+            for (uint32_t i = 0; i < 8U; i++) {
+                put_be32(cn1 + cur + 88U + 16U + i * 8U, 52U + i);
+                put_be32(cn1 + cur + 88U + 20U + i * 8U, 1U);
+            }
+            cur += 248U;
+            size_t r3 = cur;
+            ulen = ascii_to_u16("frag_b.bin", u16);
+            cur = write_hfsp_cat_key(cn1, cur, 2U, u16, ulen);
+            put_be16(cn1 + cur, 2U); put_be32(cn1 + cur + 8U, 51U); put_be16(cn1 + cur + 42U, 0100644);
+            put_be64(cn1 + cur + 88U + 0U, 12ULL * bsz); put_be32(cn1 + cur + 88U + 12U, 12U);
+            for (uint32_t i = 0; i < 8U; i++) {
+                put_be32(cn1 + cur + 88U + 16U + i * 8U, 64U + i);
+                put_be32(cn1 + cur + 88U + 20U + i * 8U, 1U);
+            }
+            cur += 248U;
+            put_be16(cn1 + c_nsz - 2U, (uint16_t)r0);
+            put_be16(cn1 + c_nsz - 4U, (uint16_t)r1);
+            put_be16(cn1 + c_nsz - 6U, (uint16_t)r2);
+            put_be16(cn1 + c_nsz - 8U, (uint16_t)r3);
+            put_be16(cn1 + c_nsz - 10U, (uint16_t)cur);
+
+            aex_open_options_t rw_opts;
+            memset(&rw_opts, 0, sizeof(rw_opts));
+            rw_opts.partition_index = -1; rw_opts.volume_index = -1; rw_opts.writable = 1;
+            rw_mem_t rwm = { img, sz };
+            aex_t *fs = NULL;
+            assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) == 0);
+
+            /* Pre-1970 timestamp test */
+            uint64_t ts_ino = 0;
+            assert(aex_create(fs, aex_root_ino(fs), "apollo11.txt", 0644, &ts_ino) == 0);
+            assert(aex_utimens(fs, ts_ino, -14159025LL, -14159025LL) == 0); /* July 1969 */
+            aex_attr_t tattr;
+            assert(aex_getattr(fs, ts_ino, &tattr) == 0);
+            assert(tattr.mtime_sec == -14159025LL && tattr.atime_sec == -14159025LL);
+
+            /* Create 90 files in /deep -> forces depth >= 3 in 1024-byte Catalog B-tree! */
+            uint64_t deep_dir = 0;
+            assert(aex_mkdir(fs, aex_root_ino(fs), "deep", 0755, &deep_dir) == 0);
+            for (int i = 0; i < 90; i++) {
+                char fn[32];
+                snprintf(fn, sizeof(fn), "entry_%03d.txt", i);
+                uint64_t fino = 0;
+                assert(aex_create(fs, deep_dir, fn, 0644, &fino) == 0);
+            }
+            /* Confirm B-tree actually reached depth >= 3! */
+            uint16_t depth_now = aex_be16(img + 10U * bsz + 14U);
+            assert(depth_now >= 3U);
+
+            /* Delete 80 of the 90 files (emptying entire leaf nodes AND intermediate index nodes!) */
+            for (int i = 0; i < 80; i++) {
+                char fn[32];
+                snprintf(fn, sizeof(fn), "entry_%03d.txt", i);
+                assert(aex_unlink(fs, deep_dir, fn) == 0);
+            }
+
+            /* Test overflow extent shrinking (partial overflow trim, full overflow delete, and unlink) */
+            uint64_t fa = 0;
+            assert(aex_lookup_path(fs, "/frag_a.bin", &fa) == 0);
+            uint64_t tot_b = 0, used_before = 0, used_after_part = 0, used_after_trunc = 0, used_after_unlink = 0;
+            uint32_t out_bsz = 0;
+            assert(aex_statfs(fs, &tot_b, &used_before, &out_bsz) == 0);
+            /* Partial trim of overflow record: 12 blocks -> 10 blocks (frees 2 overflow blocks, keeps 2 overflow blocks) */
+            assert(aex_truncate(fs, fa, 10ULL * bsz) == 0);
+            assert(aex_statfs(fs, &tot_b, &used_after_part, &out_bsz) == 0);
+            assert(used_before - used_after_part == 2ULL * bsz);
+            /* Verify block 9 (still in overflow!) reads back exact 0x39 pattern */
+            uint8_t check_blk[4096];
+            size_t got_ov = 0;
+            assert(aex_read(fs, fa, 9ULL * bsz, bsz, check_blk, &got_ov) == 0 && got_ov == bsz);
+            assert(check_blk[0] == 0x39U && check_blk[bsz - 1U] == 0x39U);
+            /* Full trim past overflow: 10 blocks -> 2 blocks (frees 2 overflow + 6 inline = 8 blocks) */
+            assert(aex_truncate(fs, fa, 2ULL * bsz) == 0);
+            assert(aex_statfs(fs, &tot_b, &used_after_trunc, &out_bsz) == 0);
+            assert(used_after_part - used_after_trunc == 8ULL * bsz);
+            /* Unlink frag_b (12 blocks incl. 4 overflow blocks) -> frees all 12 blocks + deletes overflow record */
+            assert(aex_unlink(fs, aex_root_ino(fs), "frag_b.bin") == 0);
+            assert(aex_statfs(fs, &tot_b, &used_after_unlink, &out_bsz) == 0);
+            assert(used_after_trunc - used_after_unlink == 12ULL * bsz);
+            assert(aex_sync(fs) == 0);
+            aex_close(fs);
+
+            /* Reopen read-only and verify B-tree integrity, pre-1970 timestamp, surviving files, and truncated frag_a */
+            assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) == 0);
+            uint64_t check_ino = 0;
+            assert(aex_lookup_path(fs, "/apollo11.txt", &check_ino) == 0);
+            assert(aex_getattr(fs, check_ino, &tattr) == 0);
+            assert(tattr.mtime_sec == -14159025LL);
+            for (int i = 0; i < 80; i++) {
+                char p[64];
+                snprintf(p, sizeof(p), "/deep/entry_%03d.txt", i);
+                assert(aex_lookup_path(fs, p, &check_ino) == -ENOENT);
+            }
+            for (int i = 80; i < 90; i++) {
+                char p[64];
+                snprintf(p, sizeof(p), "/deep/entry_%03d.txt", i);
+                assert(aex_lookup_path(fs, p, &check_ino) == 0);
+            }
+            assert(aex_lookup_path(fs, "/frag_a.bin", &check_ino) == 0);
+            assert(aex_getattr(fs, check_ino, &tattr) == 0 && tattr.size == 2ULL * bsz);
+            assert(aex_lookup_path(fs, "/frag_b.bin", &check_ino) == -ENOENT);
+            aex_close(fs);
+            free(img);
+        }
+        printf("  [PASS] HFS+ >16 extents + Classic HFS overflow + pre-1970 time + depth>=3 delete + overflow shrink\n");
+    }
+
+    /* 12. Crypto & Checksum Known-Answer Tests (CRC32c, FIPS-197 AES-128/192/256, RFC 6070 PBKDF2) */
+    {
+        /* CRC32c("123456789") = 0xE3069283 */
+        uint32_t crc = aex_crc32c(0xFFFFFFFFU, "123456789", 9U) ^ 0xFFFFFFFFU;
+        assert(crc == 0xE3069283U);
+
+        /* FIPS-197 Appendix C AES-128 / AES-192 / AES-256 test vectors */
+        static const uint8_t pt[16] = { 0x00,0x11,0x22,0x33,0x44,0x55,0x66,0x77,0x88,0x99,0xAA,0xBB,0xCC,0xDD,0xEE,0xFF };
+        static const uint8_t key32[32] = {
+            0x00,0x01,0x02,0x03,0x04,0x05,0x06,0x07,0x08,0x09,0x0A,0x0B,0x0C,0x0D,0x0E,0x0F,
+            0x10,0x11,0x12,0x13,0x14,0x15,0x16,0x17,0x18,0x19,0x1A,0x1B,0x1C,0x1D,0x1E,0x1F
+        };
+        static const uint8_t ct128[16] = { 0x69,0xC4,0xE0,0xD8,0x6A,0x7B,0x04,0x30,0xD8,0xCD,0xB7,0x80,0x70,0xB4,0xC5,0x5A };
+        static const uint8_t ct192[16] = { 0xDD,0xA9,0x7C,0xA4,0x86,0x4C,0xDF,0xE0,0x6E,0xAF,0x70,0xA0,0xEC,0x0D,0x71,0x91 };
+        static const uint8_t ct256[16] = { 0x8E,0xA2,0xB7,0xCA,0x51,0x67,0x45,0xBF,0xEA,0xFC,0x49,0x90,0x4B,0x49,0x60,0x89 };
+        const size_t klens[3] = { 16U, 24U, 32U };
+        const uint8_t *cts[3] = { ct128, ct192, ct256 };
+        for (int i = 0; i < 3; i++) {
+            aex_aes_ctx_t ec, dc;
+            uint8_t out[16], dec[16];
+            assert(aex_aes_init_enc(&ec, key32, klens[i]) == 0);
+            assert(aex_aes_init_dec(&dc, key32, klens[i]) == 0);
+            aex_aes_encrypt_block(&ec, pt, out);
+            assert(memcmp(out, cts[i], 16U) == 0);
+            aex_aes_decrypt_block(&dc, out, dec);
+            assert(memcmp(dec, pt, 16U) == 0);
+        }
+
+        /* RFC 6070 PBKDF2-HMAC-SHA1("password", "salt", c=2, dkLen=20) */
+        static const uint8_t pbkdf1_want[20] = {
+            0xEA,0x6C,0x01,0x4D,0xC7,0x2D,0x6F,0x8C,0xCD,0x1E,
+            0xD9,0x2A,0xCE,0x1D,0x41,0xF0,0xD8,0xDE,0x89,0x57
+        };
+        uint8_t dk1[20];
+        aex_pbkdf2_sha1("password", 8U, (const uint8_t *)"salt", 4U, 2U, dk1, 20U);
+        assert(memcmp(dk1, pbkdf1_want, 20U) == 0);
+
+        /* PBKDF2-HMAC-SHA256("password", "salt", c=2, dkLen=32) */
+        static const uint8_t pbkdf256_want[32] = {
+            0xAE,0x4D,0x0C,0x95,0xAF,0x6B,0x46,0xD3,0x2D,0x0A,0xDF,0xF9,0x28,0xF0,0x6D,0xD0,
+            0x2A,0x30,0x3F,0x8E,0xF3,0xC2,0x51,0xDF,0xD6,0xE2,0xD8,0x5A,0x95,0x47,0x4C,0x43
+        };
+        uint8_t dk256[32];
+        aex_pbkdf2_sha256("password", 8U, (const uint8_t *)"salt", 4U, 2U, dk256, 32U);
+        assert(memcmp(dk256, pbkdf256_want, 32U) == 0);
+        printf("  [PASS] CRC32c + FIPS-197 AES-128/192/256 + RFC 6070 PBKDF2-SHA1/SHA256 vectors\n");
+    }
 
     printf("==> All apple-explorer tests PASSED.\n");
     return 0;

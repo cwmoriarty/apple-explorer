@@ -17,6 +17,31 @@
 #define APFS_SNAP_DIR_INO    0xFF00000000000001ULL
 #define APFS_BACKUPS_DIR_INO 0xFF00000000000002ULL
 
+#define APFS_FEXT_CRYPTO_ID_IS_TWEAK 0x01U
+#define APFS_PROTECTION_CLASS_F      6U
+#define APFS_CRYPTO_SW_ID            4ULL
+
+#define APFS_NODE_CACHE_SLOTS        32U
+#define APFS_CRYPTO_CACHE_SLOTS      16U
+
+typedef struct {
+    int       valid;
+    uint64_t  paddr;
+    int       is_encrypted;
+    uint64_t  last_used;
+    uint8_t  *buf;
+} apfs_node_cache_entry_t;
+
+typedef struct {
+    int           valid;
+    uint64_t      tree_paddr;
+    uint64_t      crypto_id;
+    int           is_plaintext;
+    uint64_t      last_used;
+    aex_aes_ctx_t dec_k1;
+    aex_aes_ctx_t enc_k2;
+} apfs_crypto_cache_entry_t;
+
 typedef struct {
     uint64_t xid;
     int64_t  create_sec;
@@ -46,6 +71,11 @@ typedef struct {
     uint8_t           vek_raw[32];
     aex_aes_ctx_t     vek_dec_k1;
     aex_aes_ctx_t     vek_enc_k2;
+
+    apfs_node_cache_entry_t   node_cache[APFS_NODE_CACHE_SLOTS];
+    uint64_t                  node_cache_clock;
+    apfs_crypto_cache_entry_t crypto_cache[APFS_CRYPTO_CACHE_SLOTS];
+    uint64_t                  crypto_cache_clock;
 
     uint64_t          decmp_cache_ino;
     uint8_t          *decmp_cache_buf;
@@ -86,14 +116,44 @@ static int decrypt_xts_blocks(
     return 0;
 }
 
-static int read_vol_block(const apfs_priv_t *ap, uint64_t paddr, int is_encrypted_btree, uint8_t *buf) {
+static int read_vol_block(apfs_priv_t *ap, uint64_t paddr, int is_encrypted_btree, uint8_t *buf) {
+    int enc_flag = (ap->encrypted && is_encrypted_btree) ? 1 : 0;
+    for (size_t i = 0; i < APFS_NODE_CACHE_SLOTS; i++) {
+        if (ap->node_cache[i].valid &&
+            ap->node_cache[i].paddr == paddr &&
+            ap->node_cache[i].is_encrypted == enc_flag &&
+            ap->node_cache[i].buf) {
+            ap->node_cache[i].last_used = ++ap->node_cache_clock;
+            memcpy(buf, ap->node_cache[i].buf, ap->block_size);
+            return 0;
+        }
+    }
+
     int rc = read_raw_block(&ap->slice, ap->block_size, paddr, buf);
     if (rc != 0) return rc;
-    if (ap->encrypted && is_encrypted_btree) {
+    if (enc_flag) {
         rc = decrypt_xts_blocks(&ap->vek_dec_k1, &ap->vek_enc_k2, paddr, ap->block_size, buf, 1U);
         if (rc != 0) return rc;
     }
-    return verify_apfs_obj(buf, ap->block_size);
+    rc = verify_apfs_obj(buf, ap->block_size);
+    if (rc != 0) return rc;
+
+    size_t victim = 0;
+    for (size_t i = 0; i < APFS_NODE_CACHE_SLOTS; i++) {
+        if (!ap->node_cache[i].valid) { victim = i; break; }
+        if (ap->node_cache[i].last_used < ap->node_cache[victim].last_used) victim = i;
+    }
+    if (!ap->node_cache[victim].buf) {
+        ap->node_cache[victim].buf = (uint8_t *)malloc(ap->block_size);
+    }
+    if (ap->node_cache[victim].buf) {
+        memcpy(ap->node_cache[victim].buf, buf, ap->block_size);
+        ap->node_cache[victim].paddr = paddr;
+        ap->node_cache[victim].is_encrypted = enc_flag;
+        ap->node_cache[victim].last_used = ++ap->node_cache_clock;
+        ap->node_cache[victim].valid = 1;
+    }
+    return 0;
 }
 
 /* Scan container superblock at block 0 + checkpoint descriptor ring for newest valid NXSB */
@@ -159,67 +219,89 @@ static int omap_lookup(
     uint64_t *out_paddr
 ) {
     if (tree_root_paddr == 0) return -ENOENT;
-    uint8_t *nbuf = (uint8_t *)malloc(bsz);
+    uint8_t stack_buf[4096];
+    uint8_t *nbuf = (bsz <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(bsz);
     if (!nbuf) return -ENOMEM;
 
     uint64_t cur_paddr = tree_root_paddr;
     for (int depth = 0; depth < 16; depth++) {
         if (read_raw_block(sl, bsz, cur_paddr, nbuf) != 0 || verify_apfs_obj(nbuf, bsz) != 0) {
-            free(nbuf);
+            if (nbuf != stack_buf) free(nbuf);
             return -EIO;
         }
         uint16_t flags = aex_le16(nbuf + 32U);
         uint32_t nkeys = aex_le32(nbuf + 36U);
         uint16_t toc_off = aex_le16(nbuf + 40U);
         uint16_t toc_len = aex_le16(nbuf + 42U);
-        size_t key_base = 56U + toc_off + toc_len;
-        size_t val_end = bsz - ((flags & 0x0001U) ? 40U : 0U);
-        if (key_base >= val_end) { free(nbuf); return -EINVAL; }
+        size_t key_base = 56U + (size_t)toc_off + (size_t)toc_len;
+        size_t val_end = (size_t)bsz - ((flags & 0x0001U) ? 40U : 0U);
+        if (key_base >= val_end || nkeys == 0) {
+            if (nbuf != stack_buf) free(nbuf);
+            return (nkeys == 0) ? -ENOENT : -EINVAL;
+        }
+        uint32_t max_toc_keys = (uint32_t)((key_base - (56U + (size_t)toc_off)) / 4U);
+        if (nkeys > max_toc_keys) nkeys = max_toc_keys;
+        if (nkeys == 0) {
+            if (nbuf != stack_buf) free(nbuf);
+            return -ENOENT;
+        }
 
+        /* Binary search sorted OMAP (oid, xid) keys for the greatest key <= (target_oid, max_xid) */
+        uint32_t lo = 0, hi = nkeys;
         int best_idx = -1;
-        for (uint32_t i = 0; i < nkeys; i++) {
-            size_t tpos = 56U + toc_off + (size_t)i * 4U;
-            if (tpos + 4U > key_base) break;
-            uint16_t koff = aex_le16(nbuf + tpos);
-            if (key_base + koff + 16U > val_end) continue;
-            uint64_t k_oid = aex_le64(nbuf + key_base + koff);
-            uint64_t k_xid = aex_le64(nbuf + key_base + koff + 8U);
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2U;
+            size_t mtpos = 56U + (size_t)toc_off + (size_t)mid * 4U;
+            uint16_t mkoff = aex_le16(nbuf + mtpos);
+            if (key_base + (size_t)mkoff + 16U > val_end) {
+                if (nbuf != stack_buf) free(nbuf);
+                return -EINVAL;
+            }
+            uint64_t k_oid = aex_le64(nbuf + key_base + mkoff);
+            uint64_t k_xid = aex_le64(nbuf + key_base + mkoff + 8U);
             if (k_oid < target_oid || (k_oid == target_oid && k_xid <= max_xid)) {
-                best_idx = (int)i;
+                best_idx = (int)mid;
+                lo = mid + 1U;
             } else {
-                break;
+                hi = mid;
             }
         }
-        if (best_idx < 0) { free(nbuf); return -ENOENT; }
+        if (best_idx < 0) {
+            if (nbuf != stack_buf) free(nbuf);
+            return -ENOENT;
+        }
 
-        size_t tpos = 56U + toc_off + (size_t)best_idx * 4U;
+        size_t tpos = 56U + (size_t)toc_off + (size_t)best_idx * 4U;
         uint16_t koff = aex_le16(nbuf + tpos);
         uint16_t voff = aex_le16(nbuf + tpos + 2U);
-        if (voff > val_end) { free(nbuf); return -EINVAL; }
+        if (voff > val_end || (val_end - voff) < key_base) {
+            if (nbuf != stack_buf) free(nbuf);
+            return -EINVAL;
+        }
 
         if ((flags & 0x0002U) != 0) { /* Leaf node */
             uint64_t k_oid = aex_le64(nbuf + key_base + koff);
-            if (k_oid != target_oid || val_end - voff + 16U > bsz) {
-                free(nbuf);
+            if (k_oid != target_oid || voff < 16U) {
+                if (nbuf != stack_buf) free(nbuf);
                 return -ENOENT;
             }
             uint32_t ov_flags = aex_le32(nbuf + (val_end - voff));
             if ((ov_flags & 0x00000001U) != 0) { /* OMAP_VAL_DELETED */
-                free(nbuf);
+                if (nbuf != stack_buf) free(nbuf);
                 return -ENOENT;
             }
             *out_paddr = aex_le64(nbuf + (val_end - voff) + 8U);
-            free(nbuf);
+            if (nbuf != stack_buf) free(nbuf);
             return 0;
         } else { /* Index node -> value is paddr_t (8 bytes) */
-            if (val_end - voff + 8U > bsz) {
-                free(nbuf);
+            if (voff < 8U) {
+                if (nbuf != stack_buf) free(nbuf);
                 return -EINVAL;
             }
             cur_paddr = aex_le64(nbuf + (val_end - voff));
         }
     }
-    free(nbuf);
+    if (nbuf != stack_buf) free(nbuf);
     return -ELOOP;
 }
 
@@ -410,7 +492,7 @@ typedef int (*apfs_kv_cb)(
 );
 
 static int apfs_btree_scan_id(
-    const apfs_priv_t *ap,
+    apfs_priv_t *ap,
     uint64_t tree_root_paddr,
     uint64_t omap_tree_paddr, /* 0 if physical tree (like snap_meta_tree), non-0 if virtual FS tree */
     uint64_t max_xid,
@@ -422,11 +504,12 @@ static int apfs_btree_scan_id(
     int depth
 ) {
     if (tree_root_paddr == 0 || depth > 16) return 0;
-    uint8_t *nbuf = (uint8_t *)malloc(ap->block_size);
+    uint8_t stack_buf[4096];
+    uint8_t *nbuf = (ap->block_size <= sizeof(stack_buf)) ? stack_buf : (uint8_t *)malloc(ap->block_size);
     if (!nbuf) return -ENOMEM;
 
     if (read_vol_block(ap, tree_root_paddr, is_encrypted, nbuf) != 0) {
-        free(nbuf);
+        if (nbuf != stack_buf) free(nbuf);
         return -EIO;
     }
 
@@ -435,28 +518,59 @@ static int apfs_btree_scan_id(
     uint16_t toc_off = aex_le16(nbuf + 40U);
     uint16_t toc_len = aex_le16(nbuf + 42U);
     int fixed_kv = (flags & 0x0004U) != 0;
-    size_t key_base = 56U + toc_off + toc_len;
-    size_t val_end = ap->block_size - ((flags & 0x0001U) ? 40U : 0U);
-    if (key_base >= val_end) { free(nbuf); return -EINVAL; }
+    size_t toc_stride = fixed_kv ? 4U : 8U;
+    size_t key_base = 56U + (size_t)toc_off + (size_t)toc_len;
+    size_t val_end = (size_t)ap->block_size - ((flags & 0x0001U) ? 40U : 0U);
+    if (key_base >= val_end) {
+        if (nbuf != stack_buf) free(nbuf);
+        return -EINVAL;
+    }
+    uint32_t max_toc_keys = (uint32_t)((key_base - (56U + (size_t)toc_off)) / toc_stride);
+    if (nkeys > max_toc_keys) nkeys = max_toc_keys;
 
-    for (uint32_t i = 0; i < nkeys; i++) {
+    uint32_t start_i = 0;
+    if (filter_by_id && nkeys > 0) {
+        /* Binary search for the first key with oid >= target_obj_id */
+        uint32_t lo = 0, hi = nkeys;
+        while (lo < hi) {
+            uint32_t mid = lo + (hi - lo) / 2U;
+            size_t mtpos = 56U + (size_t)toc_off + (size_t)mid * toc_stride;
+            uint16_t mkoff = aex_le16(nbuf + mtpos);
+            uint16_t mklen = fixed_kv ? 8U : aex_le16(nbuf + mtpos + 2U);
+            if (mklen < 8U || key_base + (size_t)mkoff + 8U > val_end) {
+                /* Corrupt TOC entry: fall back to linear scan from 0 */
+                lo = 0;
+                break;
+            }
+            uint64_t moid = aex_le64(nbuf + key_base + mkoff) & 0x0FFFFFFFFFFFFFFFULL;
+            if (moid < target_obj_id) lo = mid + 1U;
+            else hi = mid;
+        }
+        if ((flags & 0x0002U) != 0) {
+            start_i = lo;
+        } else {
+            /* Index node: child before `lo` may hold trailing records with oid == target_obj_id */
+            start_i = (lo > 0) ? (lo - 1U) : 0U;
+        }
+    }
+
+    for (uint32_t i = start_i; i < nkeys; i++) {
         uint16_t koff = 0, klen = 0, voff = 0, vlen = 0;
+        size_t tpos = 56U + (size_t)toc_off + (size_t)i * toc_stride;
+        if (tpos + toc_stride > key_base) break;
         if (fixed_kv) {
-            size_t tpos = 56U + toc_off + (size_t)i * 4U;
-            if (tpos + 4U > key_base) break;
             koff = aex_le16(nbuf + tpos);
             voff = aex_le16(nbuf + tpos + 2U);
             klen = 8U;
             vlen = ((flags & 0x0002U) != 0) ? 16U : 8U;
         } else {
-            size_t tpos = 56U + toc_off + (size_t)i * 8U;
-            if (tpos + 8U > key_base) break;
             koff = aex_le16(nbuf + tpos);
             klen = aex_le16(nbuf + tpos + 2U);
             voff = aex_le16(nbuf + tpos + 4U);
             vlen = aex_le16(nbuf + tpos + 6U);
         }
-        if (klen < 8U || key_base + koff + klen > val_end || voff > val_end || (val_end - voff) + vlen > ap->block_size) {
+        if (klen < 8U || key_base + (size_t)koff + (size_t)klen > val_end ||
+            voff > val_end || vlen > voff || (val_end - voff) < key_base) {
             continue;
         }
 
@@ -472,7 +586,7 @@ static int apfs_btree_scan_id(
                 if (oid > target_obj_id) break;
             }
             if (cb(cb_ctx, oid, otype, kptr, klen, vptr, vlen) != 0) {
-                free(nbuf);
+                if (nbuf != stack_buf) free(nbuf);
                 return 1;
             }
         } else { /* Index node */
@@ -480,10 +594,10 @@ static int apfs_btree_scan_id(
             if (filter_by_id && oid > target_obj_id) break;
             /* Check next key's oid to skip subtrees strictly before target_obj_id */
             if (filter_by_id && i + 1U < nkeys) {
-                size_t ntpos = 56U + toc_off + (size_t)(i + 1U) * (fixed_kv ? 4U : 8U);
+                size_t ntpos = 56U + (size_t)toc_off + (size_t)(i + 1U) * toc_stride;
                 if (ntpos + 2U <= key_base) {
                     uint16_t nkoff = aex_le16(nbuf + ntpos);
-                    if (key_base + nkoff + 8U <= val_end) {
+                    if (key_base + (size_t)nkoff + 8U <= val_end) {
                         uint64_t next_oid = aex_le64(nbuf + key_base + nkoff) & 0x0FFFFFFFFFFFFFFFULL;
                         if (next_oid < target_obj_id) continue;
                     }
@@ -500,11 +614,14 @@ static int apfs_btree_scan_id(
                 ap, child_paddr, omap_tree_paddr, max_xid, is_encrypted,
                 filter_by_id, target_obj_id, cb, cb_ctx, depth + 1
             );
-            if (sub == 1) { free(nbuf); return 1; }
+            if (sub == 1) {
+                if (nbuf != stack_buf) free(nbuf);
+                return 1;
+            }
         }
     }
 
-    free(nbuf);
+    if (nbuf != stack_buf) free(nbuf);
     return 0;
 }
 
@@ -686,8 +803,9 @@ static int parse_xattr_cb(
 
 typedef struct {
     int      found;
+    uint32_t persistent_class;
     uint16_t key_len;
-    uint8_t  key_bytes[64];
+    uint8_t  key_bytes[80];
 } apfs_crypto_query_t;
 
 static int parse_crypto_state_cb(
@@ -702,23 +820,122 @@ static int parse_crypto_state_cb(
     (void)obj_id; (void)key; (void)key_len;
     if (obj_type != APFS_TYPE_CRYPTO_STATE || val_len < 24U) return 0;
     apfs_crypto_query_t *cq = (apfs_crypto_query_t *)ctx;
+    uint32_t pclass = aex_le32(val + 12U);
     uint16_t klen = aex_le16(val + 22U);
-    if (klen == 0 || klen > sizeof(cq->key_bytes) || (size_t)24U + klen > val_len) return 0;
+    if (klen > sizeof(cq->key_bytes) || (size_t)24U + klen > val_len) return 0;
+    if (pclass != APFS_PROTECTION_CLASS_F && klen == 0) return 0;
     cq->found = 1;
+    cq->persistent_class = pclass;
     cq->key_len = klen;
-    memcpy(cq->key_bytes, val + 24U, klen);
+    if (klen > 0) memcpy(cq->key_bytes, val + 24U, klen);
     return 1;
 }
 
+static int apfs_resolve_crypto_state(
+    apfs_priv_t *ap,
+    uint64_t tree_paddr,
+    uint64_t max_xid,
+    uint64_t crypto_id,
+    int *out_is_plaintext,
+    aex_aes_ctx_t *out_dec_k1,
+    aex_aes_ctx_t *out_enc_k2
+) {
+    for (size_t i = 0; i < APFS_CRYPTO_CACHE_SLOTS; i++) {
+        if (ap->crypto_cache[i].valid &&
+            ap->crypto_cache[i].tree_paddr == tree_paddr &&
+            ap->crypto_cache[i].crypto_id == crypto_id) {
+            ap->crypto_cache[i].last_used = ++ap->crypto_cache_clock;
+            *out_is_plaintext = ap->crypto_cache[i].is_plaintext;
+            if (!ap->crypto_cache[i].is_plaintext) {
+                *out_dec_k1 = ap->crypto_cache[i].dec_k1;
+                *out_enc_k2 = ap->crypto_cache[i].enc_k2;
+            }
+            return 0;
+        }
+    }
+
+    apfs_crypto_query_t cq;
+    memset(&cq, 0, sizeof(cq));
+    (void)apfs_btree_scan_id(
+        ap, tree_paddr, ap->vol_omap_tree_paddr, max_xid, 1,
+        1, crypto_id, parse_crypto_state_cb, &cq, 0
+    );
+    if (!cq.found) return -EACCES;
+
+    int is_plain = 0;
+    aex_aes_ctx_t k1, k2;
+    memset(&k1, 0, sizeof(k1));
+    memset(&k2, 0, sizeof(k2));
+
+    if (cq.persistent_class == APFS_PROTECTION_CLASS_F) {
+        is_plain = 1;
+    } else {
+        uint8_t fkey[64];
+        size_t half_key = 0;
+        int rc = -EACCES;
+        if (cq.key_len == 40U) {
+            rc = aex_aes_key_unwrap(ap->vek_raw, 32U, cq.key_bytes, 40U, fkey);
+            half_key = 16U;
+        } else if (cq.key_len == 72U) {
+            rc = aex_aes_key_unwrap(ap->vek_raw, 32U, cq.key_bytes, 72U, fkey);
+            half_key = 32U;
+        } else if (cq.key_len == 32U) {
+            memcpy(fkey, cq.key_bytes, 32U);
+            half_key = 16U;
+            rc = 0;
+        } else if (cq.key_len == 64U) {
+            memcpy(fkey, cq.key_bytes, 64U);
+            half_key = 32U;
+            rc = 0;
+        }
+        aex_secure_zero(&cq, sizeof(cq));
+        if (rc != 0) {
+            aex_secure_zero(fkey, sizeof(fkey));
+            return -EACCES;
+        }
+        if (aex_aes_init_dec(&k1, fkey, half_key) != 0 ||
+            aex_aes_init_enc(&k2, fkey + half_key, half_key) != 0) {
+            aex_secure_zero(fkey, sizeof(fkey));
+            aex_secure_zero(&k1, sizeof(k1));
+            aex_secure_zero(&k2, sizeof(k2));
+            return -EINVAL;
+        }
+        aex_secure_zero(fkey, sizeof(fkey));
+    }
+    aex_secure_zero(&cq, sizeof(cq));
+
+    size_t victim = 0;
+    for (size_t i = 0; i < APFS_CRYPTO_CACHE_SLOTS; i++) {
+        if (!ap->crypto_cache[i].valid) { victim = i; break; }
+        if (ap->crypto_cache[i].last_used < ap->crypto_cache[victim].last_used) victim = i;
+    }
+    ap->crypto_cache[victim].valid = 1;
+    ap->crypto_cache[victim].tree_paddr = tree_paddr;
+    ap->crypto_cache[victim].crypto_id = crypto_id;
+    ap->crypto_cache[victim].is_plaintext = is_plain;
+    ap->crypto_cache[victim].last_used = ++ap->crypto_cache_clock;
+    ap->crypto_cache[victim].dec_k1 = k1;
+    ap->crypto_cache[victim].enc_k2 = k2;
+
+    *out_is_plaintext = is_plain;
+    if (!is_plain) {
+        *out_dec_k1 = k1;
+        *out_enc_k2 = k2;
+    }
+    aex_secure_zero(&k1, sizeof(k1));
+    aex_secure_zero(&k2, sizeof(k2));
+    return 0;
+}
+
 typedef struct {
-    const apfs_priv_t *ap;
-    uint64_t           tree_paddr;
-    uint64_t           max_xid;
-    uint64_t           req_off;
-    size_t             req_len;
-    uint8_t           *dst;
-    size_t             max_written;
-    int                err;
+    apfs_priv_t *ap;
+    uint64_t     tree_paddr;
+    uint64_t     max_xid;
+    uint64_t     req_off;
+    size_t       req_len;
+    uint8_t     *dst;
+    size_t       max_written;
+    int          err;
 } apfs_ext_read_t;
 
 static int read_extent_cb(
@@ -734,7 +951,9 @@ static int read_extent_cb(
     if (obj_type != APFS_TYPE_FILE_EXTENT || key_len < 16U || val_len < 24U) return 0;
     apfs_ext_read_t *er = (apfs_ext_read_t *)ctx;
     uint64_t log_off = aex_le64(key + 8U);
-    uint64_t ext_len = aex_le64(val + 0U) & 0x00FFFFFFFFFFFFFFULL;
+    uint64_t len_and_flags = aex_le64(val + 0U);
+    uint64_t ext_len = len_and_flags & 0x00FFFFFFFFFFFFFFULL;
+    uint8_t  ext_flags = (uint8_t)(len_and_flags >> 56);
     uint64_t phys_blk = aex_le64(val + 8U);
     uint64_t crypto_id = aex_le64(val + 16U);
     if (ext_len == 0 || ext_len > UINT64_MAX - log_off) return 0;
@@ -767,37 +986,29 @@ static int read_extent_cb(
             const aex_aes_ctx_t *enc_k2 = &er->ap->vek_enc_k2;
             aex_aes_ctx_t file_dec_k1, file_enc_k2;
             int has_file_key = 0;
+            int is_plaintext = 0;
+            uint64_t tweak_blk = phys_blk + first_b;
 
-            if (crypto_id != 0ULL && !er->ap->onekey) {
-                apfs_crypto_query_t cq;
-                memset(&cq, 0, sizeof(cq));
-                (void)apfs_btree_scan_id(
-                    er->ap, er->tree_paddr, er->ap->vol_omap_tree_paddr, er->max_xid, 1,
-                    1, crypto_id, parse_crypto_state_cb, &cq, 0
+            if (er->ap->onekey || (ext_flags & APFS_FEXT_CRYPTO_ID_IS_TWEAK) != 0U) {
+                /* FileVault 2 APFS_FS_ONEKEY / FEXT_CRYPTO_ID_IS_TWEAK: XTS tweak derives from crypto_id */
+                if (crypto_id != 0ULL || (ext_flags & APFS_FEXT_CRYPTO_ID_IS_TWEAK) != 0U) {
+                    tweak_blk = crypto_id + first_b;
+                }
+            } else if (crypto_id != 0ULL && crypto_id != APFS_CRYPTO_SW_ID) {
+                rc = apfs_resolve_crypto_state(
+                    er->ap, er->tree_paddr, er->max_xid, crypto_id,
+                    &is_plaintext, &file_dec_k1, &file_enc_k2
                 );
-                if (cq.found) {
-                    uint8_t fkey[32];
-                    int key_ok = 0;
-                    if (cq.key_len == 40U &&
-                        aex_aes_key_unwrap(er->ap->vek_raw, 32U, cq.key_bytes, 40U, fkey) == 0) {
-                        key_ok = 1;
-                    } else if (cq.key_len == 32U) {
-                        memcpy(fkey, cq.key_bytes, 32U);
-                        key_ok = 1;
-                    }
-                    if (key_ok) {
-                        aex_aes_init_dec(&file_dec_k1, fkey, 16U);
-                        aex_aes_init_enc(&file_enc_k2, fkey + 16U, 16U);
-                        dec_k1 = &file_dec_k1;
-                        enc_k2 = &file_enc_k2;
-                        has_file_key = 1;
-                    }
-                    aex_secure_zero(fkey, sizeof(fkey));
-                    aex_secure_zero(&cq, sizeof(cq));
+                if (rc == 0 && !is_plaintext) {
+                    dec_k1 = &file_dec_k1;
+                    enc_k2 = &file_enc_k2;
+                    has_file_key = 1;
                 }
             }
 
-            rc = decrypt_xts_blocks(dec_k1, enc_k2, phys_blk + first_b, bsz, tmp, nblks);
+            if (rc == 0 && !is_plaintext) {
+                rc = decrypt_xts_blocks(dec_k1, enc_k2, tweak_blk, bsz, tmp, nblks);
+            }
             if (has_file_key) {
                 aex_secure_zero(&file_dec_k1, sizeof(file_dec_k1));
                 aex_secure_zero(&file_enc_k2, sizeof(file_enc_k2));
@@ -812,7 +1023,7 @@ static int read_extent_cb(
 }
 
 static int read_dstream_bytes(
-    const apfs_priv_t *ap,
+    apfs_priv_t *ap,
     uint64_t tree_paddr,
     uint64_t max_xid,
     uint64_t private_id,
@@ -954,6 +1165,14 @@ static int drec_lookup_cb(
 static void apfs_close_priv(void *priv) {
     apfs_priv_t *ap = (apfs_priv_t *)priv;
     if (!ap) return;
+    for (size_t i = 0; i < APFS_NODE_CACHE_SLOTS; i++) {
+        if (ap->node_cache[i].buf) {
+            if (ap->encrypted) aex_secure_zero(ap->node_cache[i].buf, ap->block_size);
+            free(ap->node_cache[i].buf);
+            ap->node_cache[i].buf = NULL;
+        }
+    }
+    aex_secure_zero(ap->crypto_cache, sizeof(ap->crypto_cache));
     free(ap->decmp_cache_buf);
     aex_secure_zero(ap->vek_raw, sizeof(ap->vek_raw));
     aex_secure_zero(&ap->vek_dec_k1, sizeof(ap->vek_dec_k1));
@@ -989,7 +1208,7 @@ static int apfs_statfs(void *priv, uint64_t *total_bytes, uint64_t *used_bytes, 
 }
 
 static int apfs_getattr(void *priv, uint64_t ino, aex_attr_t *out_attr) {
-    const apfs_priv_t *ap = (const apfs_priv_t *)priv;
+    apfs_priv_t *ap = (apfs_priv_t *)priv;
     memset(out_attr, 0, sizeof(*out_attr));
 
     if (ino == APFS_SNAP_DIR_INO || ino == APFS_BACKUPS_DIR_INO) {
@@ -1042,7 +1261,7 @@ static int apfs_getattr(void *priv, uint64_t ino, aex_attr_t *out_attr) {
 }
 
 static int apfs_readdir(void *priv, uint64_t dir_ino, aex_readdir_cb cb, void *user_ctx) {
-    const apfs_priv_t *ap = (const apfs_priv_t *)priv;
+    apfs_priv_t *ap = (apfs_priv_t *)priv;
 
     if (dir_ino == APFS_SNAP_DIR_INO || dir_ino == APFS_BACKUPS_DIR_INO) {
         for (size_t i = 0; i < ap->snap_count; i++) {
@@ -1071,7 +1290,7 @@ static int apfs_readdir(void *priv, uint64_t dir_ino, aex_readdir_cb cb, void *u
 }
 
 static int apfs_lookup(void *priv, uint64_t dir_ino, const char *name, uint64_t *out_ino) {
-    const apfs_priv_t *ap = (const apfs_priv_t *)priv;
+    apfs_priv_t *ap = (apfs_priv_t *)priv;
 
     if (dir_ino == APFS_SNAP_DIR_INO || dir_ino == APFS_BACKUPS_DIR_INO) {
         for (size_t i = 0; i < ap->snap_count; i++) {
@@ -1172,7 +1391,9 @@ static int apfs_read_data(
                     rlen = rq.out_len;
                 } else if (rq.dstream_size > 0 && rq.dstream_size <= (64ULL << 20)) {
                     rbuf = (uint8_t *)malloc((size_t)rq.dstream_size);
-                    if (rbuf) (void)read_dstream_bytes(ap, tree_paddr, xid, rq.dstream_oid, rq.dstream_size, 0, (size_t)rq.dstream_size, rbuf, &rlen);
+                    if (!rbuf) { free(xq.out_data); return -ENOMEM; }
+                    int rrc = read_dstream_bytes(ap, tree_paddr, xid, rq.dstream_oid, rq.dstream_size, 0, (size_t)rq.dstream_size, rbuf, &rlen);
+                    if (rrc != 0) { free(xq.out_data); free(rbuf); return rrc; }
                 }
             }
             uint8_t *decomp = NULL;
@@ -1180,22 +1401,23 @@ static int apfs_read_data(
             int rc = aex_decmpfs_decompress(xq.out_data, xq.out_len, rbuf, rlen, ii.uncomp_size, &decomp, &decomp_len);
             free(xq.out_data);
             free(rbuf);
-            if (rc == 0 && decomp) {
-                free(ap->decmp_cache_buf);
-                ap->decmp_cache_buf = decomp;
-                ap->decmp_cache_len = decomp_len;
-                ap->decmp_cache_ino = ino;
-                ap->decmp_cache_valid = 1;
-                if (offset >= decomp_len) *out_read = 0;
-                else {
-                    size_t av = decomp_len - (size_t)offset;
-                    if (av > length) av = length;
-                    memcpy(buffer, decomp + offset, av);
-                    *out_read = av;
-                }
-                return 0;
+            if (rc != 0 || !decomp) {
+                free(decomp);
+                return (rc != 0) ? rc : -EIO;
             }
-            free(decomp);
+            free(ap->decmp_cache_buf);
+            ap->decmp_cache_buf = decomp;
+            ap->decmp_cache_len = decomp_len;
+            ap->decmp_cache_ino = ino;
+            ap->decmp_cache_valid = 1;
+            if (offset >= decomp_len) *out_read = 0;
+            else {
+                size_t av = decomp_len - (size_t)offset;
+                if (av > length) av = length;
+                memcpy(buffer, decomp + offset, av);
+                *out_read = av;
+            }
+            return 0;
         } else {
             free(xq.out_data);
         }
@@ -1205,7 +1427,7 @@ static int apfs_read_data(
 }
 
 static int apfs_readlink(void *priv, uint64_t ino, char *buffer, size_t buffer_cap, size_t *out_len) {
-    const apfs_priv_t *ap = (const apfs_priv_t *)priv;
+    apfs_priv_t *ap = (apfs_priv_t *)priv;
     uint64_t tree_paddr = 0, xid = 0, raw_ino = 0;
     uint8_t snap_tag = 0;
     decode_ino_context(ap, ino, &tree_paddr, &xid, &raw_ino, &snap_tag);
