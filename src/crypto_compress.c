@@ -1148,17 +1148,23 @@ static const uint8_t k_lzvn_opc_tbl[256] = {
                LZVN_OPC_SML_M, LZVN_OPC_SML_M, LZVN_OPC_SML_M, LZVN_OPC_SML_M
 };
 
-int aex_lzvn_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
-    if (!src || !dst || !out_len || src_len == 0) return -EINVAL;
-    if (src[0] == 0x06U && src_len == 1U) { *out_len = 0; return 0; }
+static int lzvn_decompress_with_history(
+    const uint8_t *src,
+    size_t src_len,
+    uint8_t *dst,
+    size_t dst_start,
+    size_t dst_cap,
+    size_t *out_len
+) {
+    if (!src || !dst || !out_len || src_len == 0 || dst_start > dst_cap) return -EINVAL;
 
-    size_t sp = 0, dp = 0, prev_d = 0;
+    size_t sp = 0, dp = dst_start, prev_d = 0;
     while (sp < src_len) {
         uint8_t op = src[sp++];
         size_t L = 0, M = 0, D = 0;
         switch (k_lzvn_opc_tbl[op]) {
             case LZVN_OPC_EOS:
-                *out_len = dp;
+                *out_len = dp - dst_start;
                 return 0;
             case LZVN_OPC_NOP:
                 continue;
@@ -1223,13 +1229,25 @@ int aex_lzvn_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t
         }
         if (D == 0 || D > dp) return -EINVAL;
         prev_d = D;
-        for (size_t i = 0; i < M; i++) {
-            dst[dp] = dst[dp - D];
-            dp++;
+        if (D >= M) {
+            memcpy(dst + dp, dst + dp - D, M);
+            dp += M;
+        } else if (D == 1U) {
+            memset(dst + dp, dst[dp - 1U], M);
+            dp += M;
+        } else {
+            for (size_t i = 0; i < M; i++) {
+                dst[dp] = dst[dp - D];
+                dp++;
+            }
         }
     }
-    *out_len = dp;
-    return 0;
+    /* Stream truncated before required LZVN_OPC_EOS (0x06) marker */
+    return -EIO;
+}
+
+int aex_lzvn_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    return lzvn_decompress_with_history(src, src_len, dst, 0, dst_cap, out_len);
 }
 
 /* ---------------- Full Portable Apple LZFSE (bvx1 / bvx2 / bvxn / bvx-) ---------------- */
@@ -1243,7 +1261,7 @@ int aex_lzvn_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t
 #define LZFSE_D_STATES        256
 #define LZFSE_LITERAL_STATES  1024
 #define LZFSE_FREQ_COUNT      (LZFSE_L_SYMBOLS + LZFSE_M_SYMBOLS + LZFSE_D_SYMBOLS + LZFSE_LITERAL_SYMBOLS)
-#define LZFSE_V1_HEADER_SIZE  770U
+#define LZFSE_V1_HEADER_SIZE  772U
 
 typedef struct {
     uint8_t k;
@@ -1502,6 +1520,26 @@ static int lzfse_decode_v2_header(const uint8_t *src, size_t rem, lzfse_block_hd
     return 0;
 }
 
+#define LZFSE_SCRATCH_LIT_CAP 65536U
+
+typedef struct {
+    lzfse_lit_entry_t lit_tbl[LZFSE_LITERAL_STATES];
+    lzfse_val_entry_t l_tbl[LZFSE_L_STATES];
+    lzfse_val_entry_t m_tbl[LZFSE_M_STATES];
+    lzfse_val_entry_t d_tbl[LZFSE_D_STATES];
+    uint8_t           lit_buf[LZFSE_SCRATCH_LIT_CAP];
+} lzfse_workspace_t;
+
+#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L && !defined(__STDC_NO_THREADS__)
+#define AEX_TLS _Thread_local
+#elif defined(__GNUC__) || defined(__clang__)
+#define AEX_TLS __thread
+#else
+#define AEX_TLS
+#endif
+
+static AEX_TLS lzfse_workspace_t g_lzfse_ws;
+
 static int lzfse_decode_block(
     const lzfse_block_hdr_t *h,
     const uint8_t *payload,
@@ -1554,10 +1592,10 @@ static int lzfse_decode_block(
         if (h->literal_state[i] >= LZFSE_LITERAL_STATES) return -EINVAL;
     }
 
-    lzfse_lit_entry_t lit_tbl[LZFSE_LITERAL_STATES];
-    lzfse_val_entry_t l_tbl[LZFSE_L_STATES];
-    lzfse_val_entry_t m_tbl[LZFSE_M_STATES];
-    lzfse_val_entry_t d_tbl[LZFSE_D_STATES];
+    lzfse_lit_entry_t *lit_tbl = g_lzfse_ws.lit_tbl;
+    lzfse_val_entry_t *l_tbl = g_lzfse_ws.l_tbl;
+    lzfse_val_entry_t *m_tbl = g_lzfse_ws.m_tbl;
+    lzfse_val_entry_t *d_tbl = g_lzfse_ws.d_tbl;
 
     if (lzfse_init_lit_table(lit_tbl, h->literal_freq) != 0 ||
         lzfse_init_val_table(l_tbl, LZFSE_L_STATES, LZFSE_L_SYMBOLS, h->l_freq, l_vbits, l_vbase) != 0 ||
@@ -1566,15 +1604,21 @@ static int lzfse_decode_block(
         return -EINVAL;
     }
 
-    /* 1. Decode 4-stream interleaved literals */
+    /* 1. Decode 4-stream interleaved literals (reuse TLS buffer for <= 64 KiB blocks) */
     uint8_t *literals = NULL;
+    uint8_t *literals_heap = NULL;
     if (h->n_literals > 0) {
-        literals = (uint8_t *)malloc(h->n_literals);
-        if (!literals) return -ENOMEM;
+        if (h->n_literals <= LZFSE_SCRATCH_LIT_CAP) {
+            literals = g_lzfse_ws.lit_buf;
+        } else {
+            literals_heap = (uint8_t *)malloc(h->n_literals);
+            if (!literals_heap) return -ENOMEM;
+            literals = literals_heap;
+        }
 
         lzfse_in_stream_t lin;
         int rc = lzfse_in_init(&lin, payload, h->n_literal_payload_bytes, h->literal_bits);
-        if (rc != 0) { free(literals); return rc; }
+        if (rc != 0) { free(literals_heap); return rc; }
 
         uint16_t s0 = h->literal_state[0];
         uint16_t s1 = h->literal_state[1];
@@ -1586,31 +1630,31 @@ static int lzfse_decode_block(
             uint32_t bits = 0;
 
             lzfse_lit_entry_t e0 = lit_tbl[s0];
-            if (lzfse_in_pull(&lin, e0.k, &bits) != 0) { free(literals); return -EIO; }
+            if (lzfse_in_pull(&lin, e0.k, &bits) != 0) { free(literals_heap); return -EIO; }
             literals[i + 0U] = e0.symbol;
             int32_t ns0 = (int32_t)e0.delta + (int32_t)bits;
-            if (ns0 < 0 || ns0 >= LZFSE_LITERAL_STATES) { free(literals); return -EINVAL; }
+            if (ns0 < 0 || ns0 >= LZFSE_LITERAL_STATES) { free(literals_heap); return -EINVAL; }
             s0 = (uint16_t)ns0;
 
             lzfse_lit_entry_t e1 = lit_tbl[s1];
-            if (lzfse_in_pull(&lin, e1.k, &bits) != 0) { free(literals); return -EIO; }
+            if (lzfse_in_pull(&lin, e1.k, &bits) != 0) { free(literals_heap); return -EIO; }
             literals[i + 1U] = e1.symbol;
             int32_t ns1 = (int32_t)e1.delta + (int32_t)bits;
-            if (ns1 < 0 || ns1 >= LZFSE_LITERAL_STATES) { free(literals); return -EINVAL; }
+            if (ns1 < 0 || ns1 >= LZFSE_LITERAL_STATES) { free(literals_heap); return -EINVAL; }
             s1 = (uint16_t)ns1;
 
             lzfse_lit_entry_t e2 = lit_tbl[s2];
-            if (lzfse_in_pull(&lin, e2.k, &bits) != 0) { free(literals); return -EIO; }
+            if (lzfse_in_pull(&lin, e2.k, &bits) != 0) { free(literals_heap); return -EIO; }
             literals[i + 2U] = e2.symbol;
             int32_t ns2 = (int32_t)e2.delta + (int32_t)bits;
-            if (ns2 < 0 || ns2 >= LZFSE_LITERAL_STATES) { free(literals); return -EINVAL; }
+            if (ns2 < 0 || ns2 >= LZFSE_LITERAL_STATES) { free(literals_heap); return -EINVAL; }
             s2 = (uint16_t)ns2;
 
             lzfse_lit_entry_t e3 = lit_tbl[s3];
-            if (lzfse_in_pull(&lin, e3.k, &bits) != 0) { free(literals); return -EIO; }
+            if (lzfse_in_pull(&lin, e3.k, &bits) != 0) { free(literals_heap); return -EIO; }
             literals[i + 3U] = e3.symbol;
             int32_t ns3 = (int32_t)e3.delta + (int32_t)bits;
-            if (ns3 < 0 || ns3 >= LZFSE_LITERAL_STATES) { free(literals); return -EINVAL; }
+            if (ns3 < 0 || ns3 >= LZFSE_LITERAL_STATES) { free(literals_heap); return -EINVAL; }
             s3 = (uint16_t)ns3;
         }
     }
@@ -1618,7 +1662,7 @@ static int lzfse_decode_block(
     /* 2. Decode backward L/M/D stream and reconstruct output */
     lzfse_in_stream_t lmd_in;
     int rc = lzfse_in_init(&lmd_in, payload + h->n_literal_payload_bytes, h->n_lmd_payload_bytes, h->lmd_bits);
-    if (rc != 0) { free(literals); return rc; }
+    if (rc != 0) { free(literals_heap); return rc; }
 
     uint16_t ls = h->l_state;
     uint16_t ms = h->m_state;
@@ -1632,29 +1676,29 @@ static int lzfse_decode_block(
         uint32_t bits = 0;
 
         lzfse_val_entry_t el = l_tbl[ls];
-        if (lzfse_in_pull(&lmd_in, el.total_bits, &bits) != 0) { free(literals); return -EIO; }
+        if (lzfse_in_pull(&lmd_in, el.total_bits, &bits) != 0) { free(literals_heap); return -EIO; }
         int32_t nls = (int32_t)el.delta + (int32_t)(bits >> el.value_bits);
-        if (nls < 0 || nls >= LZFSE_L_STATES) { free(literals); return -EINVAL; }
+        if (nls < 0 || nls >= LZFSE_L_STATES) { free(literals_heap); return -EINVAL; }
         ls = (uint16_t)nls;
         size_t L = (size_t)(el.vbase + (int32_t)(bits & ((1U << el.value_bits) - 1U)));
 
         lzfse_val_entry_t em = m_tbl[ms];
-        if (lzfse_in_pull(&lmd_in, em.total_bits, &bits) != 0) { free(literals); return -EIO; }
+        if (lzfse_in_pull(&lmd_in, em.total_bits, &bits) != 0) { free(literals_heap); return -EIO; }
         int32_t nms = (int32_t)em.delta + (int32_t)(bits >> em.value_bits);
-        if (nms < 0 || nms >= LZFSE_M_STATES) { free(literals); return -EINVAL; }
+        if (nms < 0 || nms >= LZFSE_M_STATES) { free(literals_heap); return -EINVAL; }
         ms = (uint16_t)nms;
         size_t M = (size_t)(em.vbase + (int32_t)(bits & ((1U << em.value_bits) - 1U)));
 
         lzfse_val_entry_t ed = d_tbl[ds];
-        if (lzfse_in_pull(&lmd_in, ed.total_bits, &bits) != 0) { free(literals); return -EIO; }
+        if (lzfse_in_pull(&lmd_in, ed.total_bits, &bits) != 0) { free(literals_heap); return -EIO; }
         int32_t nds = (int32_t)ed.delta + (int32_t)(bits >> ed.value_bits);
-        if (nds < 0 || nds >= LZFSE_D_STATES) { free(literals); return -EINVAL; }
+        if (nds < 0 || nds >= LZFSE_D_STATES) { free(literals_heap); return -EINVAL; }
         ds = (uint16_t)nds;
         size_t new_d = (size_t)(ed.vbase + (int32_t)(bits & ((1U << ed.value_bits) - 1U)));
         if (new_d != 0) prev_d = new_d;
 
         if (L > h->n_literals - lit_pos || L > block_end - dp) {
-            free(literals);
+            free(literals_heap);
             return -EINVAL;
         }
         if (L > 0) {
@@ -1664,17 +1708,25 @@ static int lzfse_decode_block(
         }
         if (M > 0) {
             if (prev_d == 0 || prev_d > dp || M > block_end - dp) {
-                free(literals);
+                free(literals_heap);
                 return -EINVAL;
             }
-            for (size_t k = 0; k < M; k++) {
-                dst[dp] = dst[dp - prev_d];
-                dp++;
+            if (prev_d >= M) {
+                memcpy(dst + dp, dst + dp - prev_d, M);
+                dp += M;
+            } else if (prev_d == 1U) {
+                memset(dst + dp, dst[dp - 1U], M);
+                dp += M;
+            } else {
+                for (size_t k = 0; k < M; k++) {
+                    dst[dp] = dst[dp - prev_d];
+                    dp++;
+                }
             }
         }
     }
 
-    free(literals);
+    free(literals_heap);
     *out_dp = dp;
     return 0;
 }
@@ -1702,8 +1754,8 @@ int aex_lzfse_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_
             sp += 12U;
             if (n_pay > src_len - sp || n_raw > dst_cap - dp) return -EINVAL;
             size_t got = 0;
-            int rc = aex_lzvn_decompress(src + sp, n_pay, dst + dp, n_raw, &got);
-            if (rc != 0) return rc;
+            int rc = lzvn_decompress_with_history(src + sp, n_pay, dst, dp, dp + n_raw, &got);
+            if (rc != 0 || got != (size_t)n_raw) return rc != 0 ? rc : -EIO;
             sp += n_pay;
             dp += got;
         } else if (magic == 0x31787662U || magic == 0x32787662U) { /* "bvx1" or "bvx2" */

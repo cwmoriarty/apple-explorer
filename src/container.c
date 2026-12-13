@@ -204,7 +204,8 @@ static int os_pread_raw(os_file_t *f, uint64_t off, size_t len, void *buf, size_
         ssize_t r = pread(f->fd, dst + done, len - done, (off_t)(off + done));
         if (r < 0) {
             if (errno == EINTR) continue;
-            break;
+            *out_got = done;
+            return -EIO;
         }
         if (r == 0) break;
         done += (size_t)r;
@@ -657,7 +658,7 @@ static int open_sparsebundle_dir(const char *dir_path, const char *password, aex
     uint64_t band_sz = 0, total_sz = 0;
     if (plist_get_u64(xml, "band-size", &band_sz) != 0 ||
         plist_get_u64(xml, "size", &total_sz) != 0 ||
-        band_sz < 4096ULL || total_sz == 0) {
+        band_sz < 4096ULL || band_sz > UINT32_MAX || total_sz == 0) {
         free(xml);
         return -EINVAL;
     }
@@ -861,7 +862,12 @@ static int try_open_udif_dmg_backing(os_file_t *f, aex_stream_t *backing, aex_st
                         size_t ncap = runs_cap * 2U;
                         if (ncap > k_max_runs) ncap = k_max_runs;
                         udif_run_t *nr = (udif_run_t *)realloc(runs, ncap * sizeof(udif_run_t));
-                        if (!nr) break;
+                        if (!nr) {
+                            free(mish);
+                            free(xml);
+                            free(runs);
+                            return -ENOMEM;
+                        }
                         runs = nr;
                         runs_cap = ncap;
                     }
