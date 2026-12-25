@@ -2036,12 +2036,13 @@ static int extract_node(aex_t *fs, uint64_t ino, const char *dest_path, int dept
         FILE *fp = _wfopen(wdest, L"wb");
         free(wdest);
         if (!fp) return -errno;
-        uint8_t *buf = (uint8_t *)malloc(65536U);
+        const size_t xfer_sz = 262144U;
+        uint8_t *buf = (uint8_t *)malloc(xfer_sz);
         if (!buf) { fclose(fp); return -ENOMEM; }
         uint64_t off = 0;
         while (off < attr.size) {
             size_t got = 0;
-            rc = aex_read(fs, ino, off, 65536U, buf, &got);
+            rc = aex_read(fs, ino, off, xfer_sz, buf, &got);
             if (rc != 0) { free(buf); fclose(fp); return rc; }
             if (got == 0) break;
             if (fwrite(buf, 1U, got, fp) != got) { free(buf); fclose(fp); return -EIO; }
@@ -2057,12 +2058,13 @@ static int extract_node(aex_t *fs, uint64_t ino, const char *dest_path, int dept
 #endif
         int fd = open(dest_path, open_flags, 0644);
         if (fd < 0) return (errno == ELOOP || errno == EISDIR) ? -ELOOP : -errno;
-        uint8_t *buf = (uint8_t *)malloc(65536U);
+        const size_t xfer_sz = 262144U;
+        uint8_t *buf = (uint8_t *)malloc(xfer_sz);
         if (!buf) { close(fd); return -ENOMEM; }
         uint64_t off = 0;
         while (off < attr.size) {
             size_t got = 0;
-            rc = aex_read(fs, ino, off, 65536U, buf, &got);
+            rc = aex_read(fs, ino, off, xfer_sz, buf, &got);
             if (rc != 0) { free(buf); close(fd); return rc; }
             if (got == 0) break;
             size_t wr = 0;

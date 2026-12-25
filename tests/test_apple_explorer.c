@@ -2538,6 +2538,21 @@ int main(void) {
         printf("  [PASS] CRC32c + FIPS-197 AES-128/192/256 + RFC 6070 PBKDF2-SHA1/SHA256 vectors\n");
     }
 
+    /* 13. v0.4.3 version & readlink 0-cap / NULL guard */
+    {
+        assert(strcmp(AEX_VERSION, "0.4.3") == 0);
+        assert(strcmp(aex_version(), "0.4.3") == 0);
+        uint8_t img[65536];
+        build_classic_hfs_image(img, sizeof(img));
+        aex_t *fs = NULL;
+        assert(aex_open_io(mem_read_cb, img, sizeof(img), NULL, &fs) == 0);
+        char sbuf[4] = {0};
+        assert(aex_readlink(fs, aex_root_ino(fs), sbuf, 0U, NULL) == -EINVAL);
+        assert(aex_readlink(fs, aex_root_ino(fs), NULL, 16U, NULL) == -EINVAL);
+        aex_close(fs);
+        printf("  [PASS] v0.4.3 version and readlink zero-cap/NULL guards\n");
+    }
+
     printf("==> All apple-explorer tests PASSED.\n");
     return 0;
 }

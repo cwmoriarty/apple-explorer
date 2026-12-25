@@ -617,11 +617,13 @@ static int lookup_hfsplus_xattr(
             aex_utf16be_to_utf8(nbuf + roff + 14U, nchars, aname, sizeof(aname));
             if (strcmp(aname, attr_name) != 0) continue;
 
-            const uint8_t *val = nbuf + roff + 2U + klen;
+            size_t val_off = (size_t)roff + 2U + (((size_t)klen + 1U) & ~(size_t)1U);
+            if (val_off + 16U > hp->att_node_size) continue;
+            const uint8_t *val = nbuf + val_off;
             uint32_t rtype = aex_be32(val);
             if (rtype == 0x00000010U) { /* kHFSPlusAttrInlineData */
                 uint32_t asz = aex_be32(val + 12U);
-                if ((size_t)(val - nbuf) + 16U + asz > hp->att_node_size) break;
+                if (val_off + 16U + asz > hp->att_node_size) break;
                 uint8_t *copy = (uint8_t *)malloc(asz ? asz : 1U);
                 if (!copy) { free(nbuf); return -ENOMEM; }
                 if (asz > 0) memcpy(copy, val + 16U, asz);
@@ -3156,6 +3158,7 @@ static int hfs_read_data(
 }
 
 static int hfs_readlink(void *priv, uint64_t ino, char *buffer, size_t buffer_cap, size_t *out_len) {
+    if (!buffer || buffer_cap == 0) return -EINVAL;
     const hfs_priv_t *hp = (const hfs_priv_t *)priv;
     const hfs_cat_item_t *it = resolve_ino(hp, ino);
     if (!it || item_ftype(it) != AEX_FT_SYMLINK) return -EINVAL;

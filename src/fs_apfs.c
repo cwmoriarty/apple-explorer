@@ -1454,6 +1454,7 @@ static int apfs_read_data(
 }
 
 static int apfs_readlink(void *priv, uint64_t ino, char *buffer, size_t buffer_cap, size_t *out_len) {
+    if (!buffer || buffer_cap == 0) return -EINVAL;
     apfs_priv_t *ap = (apfs_priv_t *)priv;
     uint64_t tree_paddr = 0, xid = 0, raw_ino = 0;
     uint8_t snap_tag = 0;
@@ -1465,13 +1466,23 @@ static int apfs_readlink(void *priv, uint64_t ino, char *buffer, size_t buffer_c
         size_t slen = sq.out_len;
         while (slen > 0 && sq.out_data[slen - 1U] == '\0') slen--;
         if (slen >= buffer_cap) slen = buffer_cap - 1U;
-        memcpy(buffer, sq.out_data, slen);
+        if (slen > 0) memcpy(buffer, sq.out_data, slen);
         buffer[slen] = '\0';
         free(sq.out_data);
         if (out_len) *out_len = slen;
         return 0;
     }
     free(sq.out_data);
+    if (sq.found && sq.dstream_size > 0) {
+        size_t want = (sq.dstream_size < (uint64_t)(buffer_cap - 1U)) ? (size_t)sq.dstream_size : (buffer_cap - 1U);
+        size_t got = 0;
+        int rc = read_dstream_bytes(ap, tree_paddr, xid, sq.dstream_oid, sq.dstream_size, 0ULL, want, buffer, &got);
+        if (rc != 0) return rc;
+        while (got > 0 && buffer[got - 1U] == '\0') got--;
+        buffer[got] = '\0';
+        if (out_len) *out_len = got;
+        return 0;
+    }
     return -EINVAL;
 }
 
