@@ -2538,19 +2538,111 @@ int main(void) {
         printf("  [PASS] CRC32c + FIPS-197 AES-128/192/256 + RFC 6070 PBKDF2-SHA1/SHA256 vectors\n");
     }
 
-    /* 13. v0.4.3 version & readlink 0-cap / NULL guard */
+    /* 13. v0.4.4 version, readlink guards, HFS+ alternate Volume Header recovery, and APFS cached OMAP + extent seek */
     {
-        assert(strcmp(AEX_VERSION, "0.4.3") == 0);
-        assert(strcmp(aex_version(), "0.4.3") == 0);
-        uint8_t img[65536];
-        build_classic_hfs_image(img, sizeof(img));
-        aex_t *fs = NULL;
-        assert(aex_open_io(mem_read_cb, img, sizeof(img), NULL, &fs) == 0);
-        char sbuf[4] = {0};
-        assert(aex_readlink(fs, aex_root_ino(fs), sbuf, 0U, NULL) == -EINVAL);
-        assert(aex_readlink(fs, aex_root_ino(fs), NULL, 16U, NULL) == -EINVAL);
-        aex_close(fs);
-        printf("  [PASS] v0.4.3 version and readlink zero-cap/NULL guards\n");
+        assert(strcmp(AEX_VERSION, "0.4.4") == 0);
+        assert(strcmp(aex_version(), "0.4.4") == 0);
+        {
+            uint8_t img[65536];
+            build_classic_hfs_image(img, sizeof(img));
+            aex_t *fs = NULL;
+            assert(aex_open_io(mem_read_cb, img, sizeof(img), NULL, &fs) == 0);
+            char sbuf[4] = {0};
+            assert(aex_readlink(fs, aex_root_ino(fs), sbuf, 0U, NULL) == -EINVAL);
+            assert(aex_readlink(fs, aex_root_ino(fs), NULL, 16U, NULL) == -EINVAL);
+            aex_close(fs);
+
+            /* Wipe primary MDB at 1024 after copying it to Alternate MDB at size - 1024 */
+            memcpy(img + sizeof(img) - 1024U, img + 1024U, 512U);
+            memset(img + 1024U, 0, 512U);
+            assert(aex_open_io(mem_read_cb, img, sizeof(img), NULL, &fs) == 0);
+            uint64_t rino = 0;
+            assert(aex_lookup_path(fs, "/ReadMe.txt", &rino) == 0);
+            aex_close(fs);
+        }
+        /* HFS+ Alternate Volume Header fallback (read-only succeeds, RW refuses) */
+        {
+            const uint32_t bsz = 4096U;
+            const size_t sz = 16U * bsz;
+            uint8_t *img = (uint8_t *)calloc(1, sz);
+            assert(img != NULL);
+            uint8_t *vh = img + 1024U;
+            put_be16(vh + 0U, 0x482BU);
+            put_be16(vh + 2U, 4U);
+            put_be32(vh + 4U, (1U << 8));
+            put_be32(vh + 40U, bsz);
+            put_be32(vh + 44U, 16U);
+            put_be32(vh + 48U, 4U);
+            put_be64(vh + 272U + 0U, 2ULL * bsz);
+            put_be32(vh + 272U + 12U, 2U);
+            put_be32(vh + 272U + 16U, 2U);
+            put_be32(vh + 272U + 20U, 2U);
+            uint8_t *cn0 = img + 2U * bsz;
+            cn0[8] = 1; put_be16(cn0 + 10U, 1U);
+            put_be32(cn0 + 14U + 10U, 1U);
+            put_be16(cn0 + 14U + 18U, (uint16_t)bsz);
+            put_be32(cn0 + 14U + 22U, 2U);
+            put_be16(cn0 + bsz - 2U, 14U);
+            uint8_t *cn1 = img + 3U * bsz;
+            cn1[8] = (uint8_t)-1; put_be16(cn1 + 10U, 2U);
+            uint16_t u16[32];
+            size_t cur = 14U, r0 = cur;
+            size_t ulen = ascii_to_u16("AltVHVol", u16);
+            cur = write_hfsp_cat_key(cn1, cur, 1U, u16, ulen);
+            put_be16(cn1 + cur, 1U); put_be32(cn1 + cur + 8U, 2U);
+            cur += 88U;
+            size_t r1 = cur;
+            ulen = ascii_to_u16("recovered.txt", u16);
+            cur = write_hfsp_cat_key(cn1, cur, 2U, u16, ulen);
+            put_be16(cn1 + cur, 2U); put_be32(cn1 + cur + 8U, 16U); put_be16(cn1 + cur + 42U, 0100644);
+            put_be64(cn1 + cur + 88U + 0U, 15ULL); put_be32(cn1 + cur + 88U + 12U, 1U);
+            put_be32(cn1 + cur + 88U + 16U, 5U); put_be32(cn1 + cur + 88U + 20U, 1U);
+            cur += 248U;
+            put_be16(cn1 + bsz - 2U, (uint16_t)r0);
+            put_be16(cn1 + bsz - 4U, (uint16_t)r1);
+            put_be16(cn1 + bsz - 6U, (uint16_t)cur);
+            memcpy(img + 5U * bsz, "ALT_VH_RECOVERY", 15U);
+
+            /* Copy primary VH to Alternate VH at sz - 1024 and wipe primary VH at 1024 */
+            memcpy(img + sz - 1024U, vh, 512U);
+            memset(vh, 0, 512U);
+
+            aex_t *fs = NULL;
+            assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) == 0);
+            uint64_t fino = 0;
+            assert(aex_lookup_path(fs, "/recovered.txt", &fino) == 0);
+            char rbuf[32] = "";
+            size_t got = 0;
+            assert(aex_read(fs, fino, 0ULL, sizeof(rbuf), rbuf, &got) == 0 && got == 15U);
+            assert(memcmp(rbuf, "ALT_VH_RECOVERY", 15U) == 0);
+            aex_close(fs);
+
+            /* RW open must refuse damaged primary VH */
+            aex_open_options_t rw_opts;
+            memset(&rw_opts, 0, sizeof(rw_opts));
+            rw_opts.partition_index = -1; rw_opts.volume_index = -1; rw_opts.writable = 1;
+            rw_mem_t rwm = { img, sz };
+            assert(aex_open_io_rw(rw_mem_read_cb, rw_mem_write_cb, &rwm, sz, &rw_opts, &fs) != 0);
+            free(img);
+        }
+        /* APFS OMAP cache + extent range seek across multi-extent file */
+        {
+            size_t sz = 65536U;
+            uint8_t *img = (uint8_t *)malloc(sz);
+            assert(img != NULL);
+            build_apfs_snapshot_image(img, sz);
+            aex_t *fs = NULL;
+            assert(aex_open_io(mem_read_cb, img, sz, NULL, &fs) == 0);
+            uint64_t fino = 0;
+            assert(aex_lookup_path(fs, "/note.txt", &fino) == 0);
+            char buf[64] = "";
+            size_t got = 0;
+            assert(aex_read(fs, fino, 5ULL, 10U, buf, &got) == 0 && got == 10U);
+            assert(memcmp(buf, "v2 updated", 10U) == 0);
+            aex_close(fs);
+            free(img);
+        }
+        printf("  [PASS] v0.4.4 version, readlink guards, HFS+ alternate VH recovery, APFS cached OMAP & extent seek\n");
     }
 
     printf("==> All apple-explorer tests PASSED.\n");

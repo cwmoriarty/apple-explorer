@@ -3236,22 +3236,43 @@ int aex_hfs_has_priv_dir_data(const aex_t *h) {
     return hp->priv_dir_data_cnid != 0U ? 1 : 0;
 }
 
+static int hfs_vh_sig_valid(const uint8_t vh[512]) {
+    uint16_t sig = aex_be16(vh);
+    if (sig == 0x482BU || sig == 0x4858U) {
+        uint32_t bsz = aex_be32(vh + 40U);
+        return (bsz >= 512U && (bsz & (bsz - 1U)) == 0U);
+    }
+    if (sig == 0x4244U) {
+        uint32_t ablk_sz = aex_be32(vh + 20U);
+        return (ablk_sz >= 512U && (ablk_sz % 512U) == 0U);
+    }
+    return 0;
+}
+
+static int hfs_read_vh_with_fallback(const aex_slice_t *sl, int allow_alt, uint8_t vh[512]) {
+    if (aex_slice_read(sl, 1024ULL, 512U, vh) == 0 && hfs_vh_sig_valid(vh)) {
+        return 0;
+    }
+    if (allow_alt && sl->size >= 4096ULL) {
+        if (aex_slice_read(sl, sl->size - 1024ULL, 512U, vh) == 0 && hfs_vh_sig_valid(vh)) {
+            return 0;
+        }
+    }
+    return -EINVAL;
+}
+
 int aex_hfs_probe_slice(const aex_slice_t *sl, aex_fs_kind_t *out_kind, char *out_label, size_t label_cap) {
     uint8_t vh[512];
-    if (aex_slice_read(sl, 1024ULL, sizeof(vh), vh) != 0) return -EIO;
+    if (hfs_read_vh_with_fallback(sl, 1, vh) != 0) return -EINVAL;
     uint16_t sig = aex_be16(vh);
 
     if (sig == 0x482BU || sig == 0x4858U) { /* 'H+' or 'HX' */
-        uint32_t bsz = aex_be32(vh + 40U);
-        if (bsz < 512U || (bsz & (bsz - 1U)) != 0) return -EINVAL;
         if (out_kind) *out_kind = AEX_FS_HFSPLUS;
         if (out_label && label_cap > 0) out_label[0] = '\0';
         return 0;
     }
 
     if (sig == 0x4244U) { /* 'BD' Classic HFS or HFS-wrapped HFS+ */
-        uint32_t ablk_sz = aex_be32(vh + 20U);
-        if (ablk_sz < 512U || (ablk_sz % 512U) != 0) return -EINVAL;
         uint16_t embed_sig = aex_be16(vh + 124U);
         if (out_kind) *out_kind = (embed_sig == 0x482BU) ? AEX_FS_HFSPLUS : AEX_FS_HFS;
         if (out_label && label_cap > 0) {
@@ -3267,7 +3288,7 @@ int aex_hfs_probe_slice(const aex_slice_t *sl, aex_fs_kind_t *out_kind, char *ou
 
 int aex_hfs_open(aex_t *h, int want_writable) {
     uint8_t vh[512];
-    int rc = aex_slice_read(&h->slice, 1024ULL, sizeof(vh), vh);
+    int rc = hfs_read_vh_with_fallback(&h->slice, !want_writable, vh);
     if (rc != 0) return rc;
 
     hfs_priv_t *hp = (hfs_priv_t *)calloc(1, sizeof(hfs_priv_t));
